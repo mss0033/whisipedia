@@ -1,22 +1,7 @@
 /// <reference types="vitest/config" />
 import { defineConfig, type Plugin } from 'vite';
+import { API_HEADERS, META_CSP } from './csp.ts';
 import { wspMockApi } from './mock/vite-plugin.ts';
-
-/**
- * Content Security Policy for the built bundle (PLAN §10.1, §10.5). The
- * daemon should send the same policy as a header; the meta tag is a second
- * line of defence when dist/ is served by something else.
- */
-export const CSP = [
-  "default-src 'self'",
-  // The Atlas's map controls draw their icons from data: SVGs (maplibre-gl.css).
-  "img-src 'self' data:",
-  // The Screening Room's projection test plays a reel made in the page (a blob: URL).
-  "media-src 'self' blob:",
-  "base-uri 'none'",
-  "object-src 'none'",
-  "form-action 'self'",
-].join('; ');
 
 function cspMeta(): Plugin {
   return {
@@ -26,7 +11,7 @@ function cspMeta(): Plugin {
       return [
         {
           tag: 'meta',
-          attrs: { 'http-equiv': 'Content-Security-Policy', content: CSP },
+          attrs: { 'http-equiv': 'Content-Security-Policy', content: META_CSP },
           injectTo: 'head-prepend',
         },
       ];
@@ -48,7 +33,10 @@ export default defineConfig({
   preview: {
     host: '127.0.0.1',
     port: 4173,
-    headers: { 'Content-Security-Policy': CSP },
+    // The API's own headers (csp.ts); the built index.html carries the meta policy as well, so the
+    // mock e2e runs under both, as a reader's browser does. The mock's /v1 answers send them too
+    // (mock/vite-plugin.ts).
+    headers: { ...API_HEADERS },
     ...(useMock ? {} : { proxy: { '/v1': { target: apiTarget, changeOrigin: false } } }),
   },
   build: {

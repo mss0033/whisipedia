@@ -51,7 +51,9 @@ The config picks Chromium in this order:
 | `live` | `npm run e2e:live`, or `WSP_E2E_URL=<url> npx playwright test` | The running daemon, which serves the built Navigator at `/` and the API at `/v1` | Checking the real library: ZIM rendering, images, ranking, latency |
 
 The mock target tests the **production bundle** (`dist/`), not the dev server,
-so the CSP meta tag and header are the real ones.
+so the CSP meta tag and header are the real ones: the preview sends the API's own header policy
+(`navigator/csp.ts`, checked against `wsp_api/security.py` by `tests/csp.test.ts`) and the built page
+carries the meta policy; a browser enforces both, as it does for a reader.
 
 The live target is **read-only**. It only sends GETs, plus `POST /v1/gaps` when a
 journey opens a missing page (harmless: it logs a gap for the gap miner). Every

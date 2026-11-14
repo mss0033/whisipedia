@@ -5,6 +5,7 @@
  */
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { Connect, Plugin } from 'vite';
+import { API_HEADERS } from '../csp.ts';
 import { handle } from './handler.ts';
 import { mapBinary } from './maps.ts';
 
@@ -28,6 +29,8 @@ export function mockMiddleware(latencyMs = 25): Connect.NextHandleFunction {
       next();
       return;
     }
+    // As the API does on every response (security.py): the policy, nosniff and the rest.
+    for (const [name, value] of Object.entries(API_HEADERS)) res.setHeader(name, value);
     const binary = req.method === 'GET' ? mapBinary(url.pathname) : null;
     if (binary) {
       // Tiles, glyphs and sprites are bytes, not JSON.

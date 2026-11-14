@@ -5,11 +5,10 @@ import { readFile } from 'node:fs/promises';
 // index.html, every referenced asset and a few API routes.
 import { createServer } from 'node:http';
 import { extname, join, normalize } from 'node:path';
+import { API_HEADERS, HEADER_CSP, META_CSP } from '../csp.ts';
 import { handle } from '../mock/handler.ts';
 
 const DIST = new URL('../dist/', import.meta.url).pathname;
-const CSP =
-  "default-src 'self'; img-src 'self' data:; media-src 'self' blob:; base-uri 'none'; object-src 'none'; form-action 'self'";
 const TYPES = {
   '.html': 'text/html; charset=utf-8',
   '.js': 'text/javascript; charset=utf-8',
@@ -41,8 +40,7 @@ const server = createServer(async (req, res) => {
     const data = await readFile(join(DIST, rel));
     res.writeHead(200, {
       'Content-Type': TYPES[extname(rel)] ?? 'application/octet-stream',
-      'Content-Security-Policy': CSP,
-      'X-Content-Type-Options': 'nosniff',
+      ...API_HEADERS,
     });
     res.end(data);
   } catch {
@@ -62,7 +60,16 @@ try {
   const index = await fetch(`${base}/`);
   const html = await index.text();
   check(index.status === 200, `index.html status ${index.status}`);
-  check(html.includes('Content-Security-Policy'), 'index.html lacks CSP meta');
+  check(
+    index.headers.get('content-security-policy') === HEADER_CSP,
+    'index.html is not served with the API header policy',
+  );
+  check(
+    html.includes(
+      `http-equiv="Content-Security-Policy" content="${META_CSP.replaceAll("'", '&#39;')}"`,
+    ),
+    'index.html lacks the CSP meta, or it is not the policy in csp.ts',
+  );
   check(html.includes('id="app"'), 'index.html lacks #app root');
   const assets = [...html.matchAll(/(?:src|href)="(\/[^"]+)"/g)].map((m) => m[1]);
   check(
