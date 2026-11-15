@@ -27,6 +27,7 @@
     "check": "npm run check:api && npm run typecheck && npm run lint && npm run test && npm run build && npm run budget && npm run smoke"
   },
   "devDependencies": {
+    "@axe-core/playwright": "4.14.0",
     "@biomejs/biome": "^2.5.15",
     "@playwright/test": "1.64.0",
     "@types/node": "^24.19.2",
@@ -38,6 +39,7 @@
   "dependencies": {
     "@protomaps/basemaps": "5.7.2",
     "maplibre-gl": "6.11.2",
+    "pdfjs-dist": "6.5.438",
     "temml": "0.13.5"
   }
 }

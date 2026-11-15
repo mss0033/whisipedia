@@ -6,6 +6,7 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { Connect, Plugin } from 'vite';
 import { API_HEADERS } from '../csp.ts';
+import { fileBinary } from './files.ts';
 import { handle } from './handler.ts';
 import { mapBinary } from './maps.ts';
 
@@ -31,6 +32,34 @@ export function mockMiddleware(latencyMs = 25): Connect.NextHandleFunction {
     }
     // As the API does on every response (security.py): the policy, nosniff and the rest.
     for (const [name, value] of Object.entries(API_HEADERS)) res.setHeader(name, value);
+    // GET only, as the API's two routes are.
+    const file = req.method === 'GET' ? fileBinary(url.pathname, req.headers.range) : null;
+    if (file) {
+      // A stored PDF: bytes, with ranges where the API sends ranges (mock/files.ts).
+      res.writeHead(file.status, file.headers);
+      if (!file.pieces) {
+        res.end(file.body);
+        return;
+      }
+      // A large body goes out piece by piece, and stops when the reader hangs up.
+      const pieces = file.pieces();
+      const send = () => {
+        for (;;) {
+          if (res.destroyed) return;
+          const next = pieces.next();
+          if (next.done) {
+            res.end();
+            return;
+          }
+          if (!res.write(next.value)) {
+            res.once('drain', send);
+            return;
+          }
+        }
+      };
+      send();
+      return;
+    }
     const binary = req.method === 'GET' ? mapBinary(url.pathname) : null;
     if (binary) {
       // Tiles, glyphs and sprites are bytes, not JSON.
