@@ -42,9 +42,12 @@ def test_shown_title(raw: str, shown: str) -> None:
     ],
 )
 def test_replay_stubs(native: str, stub: bool) -> None:
-    from wsp_core.listing import is_replay_stub
+    """A web archive's placeholder for a player it did not capture is no document. It had a list of
+    its own (``REPLAY_STUB``) for What's New until the trawl of 2026-11-10; the library's one rule
+    names every one of them."""
+    from wsp_core.listing import DEFAULT_RULE
 
-    assert is_replay_stub(native) is stub
+    assert DEFAULT_RULE.is_junk_path(native) is stub
 
 
 @pytest.mark.parametrize(

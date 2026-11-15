@@ -8,9 +8,10 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from typing import cast
 
 import pytest
-from adapters_testkit import build_zim, make_ctx, make_spec
+from adapters_testkit import REPO_ROOT, build_zim, make_ctx, make_spec
 
 from wsp_adapters._common import IncompleteGenerationError
 from wsp_adapters.kiwix import (
@@ -172,6 +173,91 @@ def test_stack_exchange_listing_pages_are_not_documents(tmp_path: Path) -> None:
     assert ids == ["questions/1/q"]
     ctx = make_ctx(make_spec("se", {**base, "skip_paths": []}), FakeFetcher(), tmp_path / "w")
     assert len(list(KiwixOpdsAdapter().documents(ctx, gen.parent))) == 3
+
+
+def test_profiles_frames_and_print_copies_are_not_documents(tmp_path: Path) -> None:
+    """Trawl 2026-11-10, data-quality 01 and 04: about 14 M of Stack Exchange's 46.9 M documents were
+    user profiles, and a crawl's Disqus frames and print copies were documents beside the pages."""
+    gen = tmp_path / "src" / "2026-08" / "upstream"
+    pages = [
+        ("questions/1/q", "Q", "<p>question</p>"),
+        ("users/12936469/hog-rider", "User Hog Rider", "<p>Hog Rider 1 reputation</p>"),
+        ("users/100", "User", "<p>u</p>"),
+        ("disqus.com/embed/comments/?base=default&f=devhints", "Disqus Comments", "<p>unable to load</p>"),
+        ("printer.gotquestions.net/GeneratePF?articleId=512", "Why", "<p>Question: why?</p>"),
+        ("www.gotquestions.org/why.html", "Why", "<p>Question: why?</p>"),
+        ("example.org/tag/news/page/2/", "news", "<p>posts</p>"),
+        ("Portal:Panama", "Portal:Panama", "<p>a curated page</p>"),
+        ("Category:Nocardia_species", "Nocardia", "<p>Nocardia species are aerobic organisms.</p>"),
+    ]
+    build_zim(gen / "se_en_all_2026-08.zim", name="se", articles=pages)
+    base = {"adapter": "kiwix-opds", "selector": {"name": "se"}, "workers": 1}
+    ctx = make_ctx(make_spec("se", base), FakeFetcher(), tmp_path / "w")
+    ids = sorted(e.native_id for e in KiwixOpdsAdapter().documents(ctx, gen.parent))
+    assert ids == [
+        "Category:Nocardia_species",
+        "Portal:Panama",
+        "questions/1/q",
+        "www.gotquestions.org/why.html",
+    ]
+    # in a bundle the rule reads the entry path, and the ids carry the book
+    bundle = make_spec("se", {**base, "prefix_books": True})
+    ids = sorted(
+        e.native_id
+        for e in KiwixOpdsAdapter().documents(make_ctx(bundle, FakeFetcher(), tmp_path / "w"), gen.parent)
+    )
+    assert ids == [
+        f"se/{i}"
+        for i in (
+            "Category:Nocardia_species",
+            "Portal:Panama",
+            "questions/1/q",
+            "www.gotquestions.org/why.html",
+        )
+    ]
+
+
+def test_the_refine_and_the_library_ask_one_rule() -> None:
+    """The adapter names its documents by the function the rule reads them with (review of plan B,
+    P1 item 2), for every Kiwix source of the registry; and its pattern is the rule's."""
+    from wsp_adapters.kiwix import prefix_books, skip_pattern
+    from wsp_core.listing import junk_rule, prefixes_books
+    from wsp_core.registry import load_registry
+
+    specs = load_registry(
+        REPO_ROOT / "registry" / "sources.yaml", REPO_ROOT / "registry" / "schema" / "source.schema.json"
+    )
+    kiwix = [s for s in specs if s.adapter == "kiwix-opds"]
+    assert len(kiwix) > 100
+    for spec in kiwix:
+        rule = junk_rule(spec)
+        assert rule is not None
+        raw = cast(dict[str, object], spec.raw["access"])
+        assert prefix_books(spec) is prefixes_books(raw) is rule.bundle, spec.id
+        # the shape the adapter's own selector reads (it names releases and finds a bundle's books
+        # by it): unpinned, a single book has no prefix; a pin is taken as it is
+        pinned = raw.get("prefix_books")
+        assert rule.bundle is (
+            pinned if isinstance(pinned, bool) else not Selector.from_spec(spec).single_book
+        )
+        assert skip_pattern(spec) == rule.regex, spec.id
+
+
+def test_the_refine_stamp_changes_with_the_patterns_and_the_recipe(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Review of plan B, P1 item 7: a digest per source, which a later adapter change can bump."""
+    from wsp_adapters import kiwix
+    from wsp_core.listing import DEFAULT_SKIP_PATHS, rules_stamp
+
+    base = {"adapter": "kiwix-opds", "selector": {"name": "se"}}
+    default = KiwixOpdsAdapter().refine_stamp(make_spec("se", base))
+    assert default == rules_stamp(DEFAULT_SKIP_PATHS, kiwix.REFINE_RECIPE)
+    assert KiwixOpdsAdapter().refine_stamp(make_spec("other", {**base, "prefix_books": True})) == default
+    own = KiwixOpdsAdapter().refine_stamp(make_spec("se", {**base, "skip_paths": ["drafts/.*"]}))
+    assert own != default
+    monkeypatch.setattr(kiwix, "REFINE_RECIPE", kiwix.REFINE_RECIPE + 1)
+    bumped = KiwixOpdsAdapter().refine_stamp(make_spec("se", base))
+    assert bumped != default
+    assert bumped.startswith(f"r{kiwix.REFINE_RECIPE}-")
 
 
 BOT_WALL_PAGE = (

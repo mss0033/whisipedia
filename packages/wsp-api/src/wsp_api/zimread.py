@@ -24,7 +24,7 @@ from typing import Protocol
 
 from libzim.reader import Archive, Entry
 
-from wsp_core.listing import BOT_WALL_MAX_BYTES, is_bot_wall_page
+from wsp_core.listing import BOT_WALL_MAX_BYTES, DEFAULT_RULE, JunkRule, is_bot_wall_page
 
 MAX_REDIRECTS = 5
 # Bytes an entry may have to be sent whole (Want.ANY): a file a page links to is read into memory and
@@ -75,7 +75,7 @@ class ZimReader(Protocol):
         """``(kind, host)`` of the website the archive copies (:func:`site_of`), or ``None``."""
         ...
 
-    def random(self, file: str) -> tuple[str, str] | None:
+    def random(self, file: str, skip: str | None = None) -> tuple[str, str] | None:
         """``(path, title)`` of a random article of ``file`` (:func:`random_article`)."""
         ...
 
@@ -168,24 +168,24 @@ def page_count(archive: Archive) -> int:
 RANDOM_TRIES = 60  # random entries drawn until one is an article (a crawl can be mostly machinery)
 
 
-# Pages a crawler captured that are no site's page: Cloudflare's bot challenges under /cdn-cgi/ were
-# most of what "Random page" opened on the Cloudflare Learning Center, and a reCAPTCHA widget and the
-# shells of embedded YouTube videos (replayweb.page's), GitHub "follow" buttons (ghbtns.com) and oEmbed
-# answers (womenshistory.si.edu/media/oembed?url=...) opened empty elsewhere (2026-10-19 audits).
-NOT_A_PAGE = re.compile(
-    r"(?:^|/)cdn-cgi/|^www\.google\.com/recaptcha/|^youtube\.fuzzy\.replayweb\.page/"
-    r"|^(?:www\.)?youtube(?:-nocookie)?\.com/embed/|^player\.vimeo\.com/|^ghbtns\.com/"
-    r"|/oembed(?:[?/]|$)"
-)
+def random_article(archive: Archive, skip: str | None = None) -> tuple[str, str] | None:
+    """``(path, title)`` of a random HTML entry that is not a redirect, a page the library's rule says
+    is no document (a crawler's captures of site machinery, listings, profiles) or a bot check in a
+    page's place (:func:`is_bot_wall_page`: an entry under ``BOT_WALL_MAX_BYTES`` is read; 2026-11-05
+    deep dive), or ``None`` after a few tries.
 
+    ``skip`` is the source's pattern of entry paths (:attr:`wsp_core.listing.JunkRule.regex`, handed
+    down by the library, which knows the source); without one the default rule decides
+    (:data:`wsp_core.listing.DEFAULT_RULE`). Either way it is the rule the refine leaves pages out by.
 
-def random_article(archive: Archive) -> tuple[str, str] | None:
-    """``(path, title)`` of a random HTML entry that is not a redirect, a crawler's capture of site
-    machinery (:data:`NOT_A_PAGE`) or of a bot check in a page's place (:func:`is_bot_wall_page`: an
-    entry under ``BOT_WALL_MAX_BYTES`` is read; 2026-11-05 deep dive), or ``None`` after a few tries."""
+    Cloudflare's bot challenges under /cdn-cgi/ were most of what "Random page" opened on the
+    Cloudflare Learning Center, and a reCAPTCHA widget, the shells of embedded YouTube videos, GitHub
+    "follow" buttons and oEmbed answers opened empty elsewhere (2026-10-19 audits): this function had
+    its own list of them until the trawl of 2026-11-10 found it had drifted from the refine's."""
+    rule = DEFAULT_RULE if skip is None else JunkRule(skip, bundle=False)
     for _ in range(RANDOM_TRIES):
         entry = archive.get_random_entry()
-        if entry.is_redirect or NOT_A_PAGE.search(entry.path):
+        if entry.is_redirect or rule.is_junk_path(entry.path):
             continue
         item = entry.get_item()
         if not str(item.mimetype).startswith("text/html"):
@@ -268,8 +268,8 @@ class InProcessZimReader:
     def warm(self, file: str) -> int | None:
         return page_count(self._cache.get(file))
 
-    def random(self, file: str) -> tuple[str, str] | None:
-        return random_article(self._cache.get(file))
+    def random(self, file: str, skip: str | None = None) -> tuple[str, str] | None:
+        return random_article(self._cache.get(file), skip)
 
     def close(self) -> None:
         pass

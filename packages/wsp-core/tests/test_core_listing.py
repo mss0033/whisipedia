@@ -4,13 +4,36 @@ import pytest
 
 from wsp_core.listing import (
     BOT_WALL_MAX_BYTES,
+    DEFAULT_RULE,
     DEFAULT_SKIP_PATHS,
+    JunkRule,
+    JunkRules,
     is_bot_wall,
     is_bot_wall_page,
-    is_default_listing,
+    junk_rule,
+    prefixes_books,
+    rules_stamp,
     skip_paths,
     skip_regex,
 )
+from wsp_core.model import SourceSpec, SourceStatus, Tier
+
+BOOK = JunkRule.of({"prefix_books": False})  # one book: a native id is the entry path
+BUNDLE = JunkRule.of({"prefix_books": True})  # a bundle: "<book>/<entry path>"
+
+
+def source(sid: str, adapter: str = "kiwix-opds", **access: object) -> SourceSpec:
+    return SourceSpec(
+        id=sid,
+        name=sid,
+        tier=Tier.T1,
+        status=SourceStatus.ACTIVE,
+        license="CC0-1.0",
+        legal_basis="open-license",
+        domain=("test",),
+        adapter=adapter,
+        raw={"id": sid, "access": {"adapter": adapter, **access}},
+    )
 
 
 @pytest.mark.parametrize(
@@ -39,11 +62,11 @@ def test_registry_overrides_and_bad_patterns() -> None:
 
 def test_a_wiki_resource_page_is_never_a_document() -> None:
     """Appropedia's file pages under ``_assets_/`` hold only the wiki's menus (2026-10-16)."""
-    assert is_default_listing("_assets_/f8eae675/File:Main_board.pdf")
-    assert is_default_listing("appropedia_en_all/_assets_/f8eae675/File:Main_board.pdf")  # in a bundle
-    assert is_default_listing("questions/tagged/first-aid")
-    assert not is_default_listing("Solar_cooker")
-    assert not is_default_listing("Notes_on_assets_/x")
+    assert BOOK.is_junk("_assets_/f8eae675/File:Main_board.pdf")
+    assert BUNDLE.is_junk("appropedia_en_all/_assets_/f8eae675/File:Main_board.pdf")
+    assert BOOK.is_junk("questions/tagged/first-aid")
+    assert not BOOK.is_junk("Solar_cooker")
+    assert not BOOK.is_junk("Notes_on_assets_/x")
     # third-party frames a web archive kept (2026-10-17 gap census)
     for frame in (
         "challenges.cloudflare.com/cdn-cgi/challenge-platform/h/b/turnstile/f/ov2/av0/rch/oyf0k/light/normal?lang=auto",
@@ -53,11 +76,11 @@ def test_a_wiki_resource_page_is_never_a_document() -> None:
         "youtube.fuzzy.replayweb.page/embed/aF5vI0NnSdA",
         "womenshistory.si.edu/media/oembed?url=https:/www.youtube.com/watch?v=6elfkbQQPew",
         "embed.spotify.com/?uri=spotify:track:2wd52lU3agY0P3x2hxPYhm",
-        "lesscss.org_en_all/ghbtns.com/github-btn.html",  # in a bundle
     ):
-        assert is_default_listing(frame), frame
-    assert not is_default_listing("www.google.com/search/howsearchworks")
-    assert not is_default_listing("womenshistory.si.edu/media/oembed-guide")
+        assert BOOK.is_junk(frame), frame
+    assert BUNDLE.is_junk("lesscss.org_en_all/ghbtns.com/github-btn.html")
+    assert not BOOK.is_junk("www.google.com/search/howsearchworks")
+    assert not BOOK.is_junk("womenshistory.si.edu/media/oembed-guide")
     assert re.fullmatch(skip_regex(DEFAULT_SKIP_PATHS), "_assets_/f8/File:OS_policy.pdf")
 
 
@@ -107,11 +130,176 @@ def test_a_captured_bot_check_page() -> None:
 
 
 def test_an_ifixit_user_profile_is_never_a_document() -> None:
-    """2026-11-05 deep dive: an iFixit profile stub titled "einstein" led the results for "Einstein", and
-    every hit for "Albert Einstien" was one (once per language edition of the archive)."""
-    assert is_default_listing("ifixit_en_all/User/1554889/einstein")
-    assert is_default_listing("User/2932530/albert einstien")
-    assert not is_default_listing("ifixit_en_all/Guide/iPhone+6+Battery+Replacement/9581")
-    assert not is_default_listing("ifixit_en_all/Device/iPhone_6")
-    assert not is_default_listing("User:Jimbo_Wales")  # a MediaWiki user page is named with a colon
-    assert not is_default_listing("ifixit_en_all/User/1554889/einstein/extra")
+    """2026-11-05 deep dive: all ten hits for "Albert Einstien" were iFixit user profiles."""
+    assert BUNDLE.is_junk("ifixit_en_all/User/1554889/einstein")
+    assert BOOK.is_junk("User/2932530/albert einstien")
+    assert not BUNDLE.is_junk("ifixit_en_all/Guide/iPhone+6+Battery+Replacement/9581")
+    assert not BUNDLE.is_junk("ifixit_en_all/Device/iPhone_6")
+    assert not BOOK.is_junk("User:Jimbo_Wales")  # a MediaWiki user page is named with a colon
+    assert not BUNDLE.is_junk("ifixit_en_all/User/1554889/einstein/extra")
+
+
+# --- trawl 2026-11-10 (data-quality 01, 04, 13): the patterns measured in P1-dry-run.md ---------------
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        # Stack Exchange (sotoki) user profiles: three in ten of the source's 46.9 M pages
+        "users/12936469/hog-rider",
+        "users/100/cheese",
+        "users/29698",
+        # third-party frames and login pages a crawl kept
+        "disqus.com/embed/comments/?base=default&f=devhints&t_i=gnupg&t_u=https:/devhints.io/gnupg",
+        "disqus.com/recommendations/?base=default&f=devhints",
+        "federation.eams.army.mil/pool/sso/authenticate/l/15?f=c&m=GET&p=10275&r=f",
+        "www.instagram.com/p/B-fYNaQhWVU/embed/captioned/?cr=1&v=14",
+        "open.spotify.com/embed/show/0l3bSRlBcKInYYzIan2TI2?utm_source=generator",
+        "trinket.io/embed/music/026277e656",
+        "customer-eq7kiuol0tk9chox.cloudflarestream.com/1dceeb7d0cf1f9b93a10a3c/iframe?poster=x",
+        "iframe.videodelivery.net/386fc45c6b24d4a7b28d4e964c9a074d?poster=https:/x",
+        "announcekit.app/widgets/v2/25unTO/view?__wb_method=POST&json-body={}",
+        "js.driftt.com/core/chat?d=1&region=US",
+        "www.cloudflare.com/cdn-cgi/l/email-protection",
+        "womenshistory.si.edu/api/oembed?url=https:/x",
+        # print copies whose article is held beside them
+        "printer.gotquestions.net/GeneratePF?articleId=512",
+        "armypubs.army.mil/ProductMaps/PubForm/Details_Printer.aspx?PUB_ID=101413",
+        # a site's tag listings, its own search results, a directory index sorted another way
+        "ragajunglism.org/tag/s-s5/page/3/",
+        "milneopentextbooks.org/tag/academic-writing/",
+        "ragajunglism.org/page/7/?s=Malhar&id=33554&post_type=page",
+        "www.encyclopedie-environnement.org/en/?s=rayonnement corps noir",
+        "www.mutopiaproject.org/ftp/SorF/O6/sorf-op6n02/?C=N;O=A",
+    ],
+)
+def test_pages_the_trawl_found_are_not_documents(path: str) -> None:
+    assert BOOK.is_junk(path)
+    assert BUNDLE.is_junk(f"some_book_en_all/{path}")
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "questions/13068/first-aid-for-minor-burns",
+        "users",  # the list of users itself: untouched, as "tags" is
+        "A/users/12/x",
+        "www.gotquestions.org/grace-of-God.html",
+        "armypubs.army.mil/ProductMaps/PubForm/Details.aspx?PUB_ID=101413",
+        "armypubs.army.mil/Errors/404.aspx?aspxerrorpath=/ProductMaps/PubForm/Details_Printer.aspx",
+        "www.mutopiaproject.org/ftp/SorF/O6/sorf-op6n02/",  # the directory index itself stays
+        "ragajunglism.org/ragas/malhar/",
+        "html/tag/div/",  # a reference page about a tag: no host before it
+        "docs.example.org/reference/html/tag/div/",  # nor is "tag" the site's first segment here
+        "example.org/search?s=x",
+        "open.spotify.com/track/7GGgQvI5O",
+        "strawpoll.com/embed/polls/7rnzmxp1DyO",  # a poll's question and options: left a document
+        "embed.reddit.com/r/selfhosted/comments/1bo9tdq/introducing_hoarder/",  # holds the post
+        "example.org/notes-on-cdn-cgi/",
+        "cdn-cgi/challenge-platform/h/b/orchestrate/chl_page/v1",  # no host before it: not a crawl's
+        "wiki/cdn-cgi/",
+        "docs.joinmastodon.org/methods/oembed/",  # a page about oEmbed
+        "API/oembed",
+        "forum.example.org/viewtopic/?s=abc&t=5",  # "s" is not a search here: not at the site's root
+        "example.org/oembed-guide",
+        # MediaWiki namespaces are not in the default (review of plan B, P1 item 3): a Portal is
+        # curated content, Talk holds explain xkcd's discussion, a File page describes an image, and
+        # WikiVet, ProofWiki and Gentoo write their articles on Category pages (dry run 2026-11-14).
+        "Portal:Panama",
+        "Talk:1234:_Douglas_Engelbart_(1925-2013)",
+        "File:Main_board.pdf",
+        "Category:Nocardia_species",
+        "Special:Search",
+    ],
+)
+def test_pages_that_stay_documents(path: str) -> None:
+    assert not BOOK.is_junk(path)
+    assert not BUNDLE.is_junk(f"some_book_en_all/{path}")
+
+
+def test_one_rule_for_a_bundle_a_single_site_and_a_wiki() -> None:
+    """Review of plan B, P1 item 2: search and the embedder also tried an id with its first segment
+    removed, for every source. In a single crawled site that segment is the host, so
+    ``example.org/users/12/x`` was hidden from search for good while the refine, which matches the
+    entry path, kept it. Now the first segment is a book only where the source prefixes books."""
+    bundle = source("stackexchange", selector={"category": "stack_exchange"})
+    site = source("kiwix-example-org", selector={"name": "example.org_en_all"})
+    wiki = source("kiwix-wikem", selector={"name": "wikem_en_all"})
+    pinned = source("kiwix-pinned", selector={"name": "one"}, prefix_books=True)
+    court = source("courtlistener", adapter="courtlistener")
+    rules = JunkRules.of([bundle, site, wiki, pinned, court])
+    assert rules.is_junk("wsp:stackexchange/stackoverflow.com_en_all/users/12936469/hog-rider")
+    assert not rules.is_junk("wsp:stackexchange/stackoverflow.com_en_all/questions/11227809/why")
+    assert not rules.is_junk("wsp:stackexchange/users/12936469")  # a book named "users" has a page
+    # a single site: the id is the entry path, host first; nothing is taken off
+    assert not rules.is_junk("wsp:kiwix-example-org/example.org/users/12/x")
+    assert not rules.is_junk("wsp:kiwix-example-org/example.org/questions/tagged/python")
+    assert rules.is_junk("wsp:kiwix-example-org/disqus.com/embed/comments/?base=default")
+    assert rules.is_junk("wsp:kiwix-example-org/example.org/tag/news/")
+    # a wiki in one book
+    assert not rules.is_junk("wsp:kiwix-wikem/Portal:Categories")
+    assert not rules.is_junk("wsp:kiwix-wikem/Sepsis")
+    assert rules.is_junk("wsp:kiwix-wikem/_assets_/f8/File:X.pdf")
+    # prefix_books pinned in the registry wins over the selector's shape
+    assert rules.is_junk("wsp:kiwix-pinned/one/users/5/x")
+    assert not rules.is_junk("wsp:kiwix-pinned/users/5/x")
+    # not a ZIM source, or not in the registry: its ids mean something else
+    assert not rules.is_junk("wsp:courtlistener/users/5/x")
+    assert not rules.is_junk("wsp:unknown/users/5/x")
+    assert junk_rule(court) is None
+    assert junk_rule(None) is None
+    # what each consumer asks is the same object: the refine with an entry path, the rest with an id
+    rule = junk_rule(bundle)
+    assert rule is not None
+    assert rule.bundle
+    assert rule.is_junk_path("users/5/x")
+    assert rule.is_junk("stackoverflow.com_en_all/users/5/x")
+    assert DEFAULT_RULE.is_junk_path("users/5/x")
+    assert not DEFAULT_RULE.bundle
+
+
+def test_a_source_the_registry_gains_later_is_asked_again() -> None:
+    known: dict[str, SourceSpec] = {}
+    rules = JunkRules(known.get)
+    assert not rules.is_junk("wsp:se/users/5/x")
+    known["se"] = source("se", selector={"name": "se_en_all"})
+    assert rules.is_junk("wsp:se/users/5/x")
+
+
+def test_a_source_with_its_own_patterns() -> None:
+    own = source("own", selector={"name": "x"}, skip_paths=["drafts/.*"])
+    none = source("none", selector={"name": "x"}, skip_paths=[])
+    rules = JunkRules.of([own, none])
+    assert rules.is_junk("wsp:own/drafts/1")
+    assert not rules.is_junk("wsp:own/users/5/x")
+    assert not rules.is_junk("wsp:none/users/5/x")
+    assert not rules.is_junk("wsp:none/")
+
+
+@pytest.mark.parametrize(
+    ("access", "bundle"),
+    [
+        ({"selector": {"name": "wikem_en_all"}}, False),
+        ({"selector": {"names": ["wikem_en_all"]}}, False),
+        ({"selector": {"names": ["a", "b"]}}, True),
+        ({"selector": {"category": "stack_exchange"}}, True),
+        ({"selector": {"name": "a", "tag": "devdocs"}}, True),
+        ({"selector": {"name": "a"}, "prefix_books": True}, True),
+        ({"selector": {"category": "x"}, "prefix_books": False}, False),
+        ({}, True),
+    ],
+)
+def test_which_sources_prefix_books(access: dict[str, object], bundle: bool) -> None:
+    assert prefixes_books(access) is bundle
+
+
+def test_the_rules_stamp_names_the_patterns_and_the_recipe() -> None:
+    """Review of plan B, P1 item 7: a digest of the source's own patterns and the adapter's recipe
+    number, so a later adapter change (P3) makes every source refined before it stale."""
+    default = rules_stamp(DEFAULT_SKIP_PATHS, 1)
+    assert re.fullmatch(r"r1-[0-9a-f]{12}", default)
+    assert rules_stamp(list(DEFAULT_SKIP_PATHS), 1) == default
+    assert rules_stamp(DEFAULT_SKIP_PATHS, 2) != default
+    assert rules_stamp(DEFAULT_SKIP_PATHS, 2).startswith("r2-")
+    assert rules_stamp((*DEFAULT_SKIP_PATHS, "x/.*"), 1) != default
+    assert rules_stamp(("a", "b"), 1) != rules_stamp(("ab",), 1) != rules_stamp(("b", "a"), 1)

@@ -5,6 +5,7 @@ from collections.abc import Iterator, Sequence
 from dataclasses import replace
 from datetime import UTC, date, datetime
 from pathlib import Path
+from typing import Any
 
 import httpx
 import pytest
@@ -26,7 +27,7 @@ from wsp_api.schemas import (
 from wsp_api.security import ASSET_PDF_CSP, asset_csp
 from wsp_api.testing import local_client
 from wsp_api.testing.browse import ENIGMA, PIXEL_PNG, CategorizedCatalog, InMemoryGapLog, browse_services
-from wsp_api.testing.fakes import SAMPLE_GEN_2, sample_services
+from wsp_api.testing.fakes import SAMPLE_GEN_2, SAMPLE_SOURCES, sample_services
 from wsp_core.ids import DocId, make_doc_id
 from wsp_core.model import DayEvent, Gap
 
@@ -514,29 +515,134 @@ def test_an_rfc_asked_by_its_number_is_answered() -> None:
     assert (missing.status_code, missing.json()["error"]["code"]) == (404, "document_not_found")
 
 
-def test_random_skips_a_crawls_captures_of_site_machinery(monkeypatch: pytest.MonkeyPatch) -> None:
-    """2026-10-19 audit: half the random pages of the Cloudflare Learning Center were its crawler's
-    captures of Cloudflare challenges (.../cdn-cgi/challenge-platform/...), which open as Not Found."""
+def _drawing(monkeypatch: pytest.MonkeyPatch, draws: list[str]) -> tuple[Any, list[str]]:
+    """An app whose catalog draws ``draws`` in order (then fails the test), and the ids it drew."""
     from wsp_api.app import library_of
 
     app = create_app(sample_services())
     lib = library_of(app)
-    draws = iter(
-        [DocId("wsp:rfc/challenges.example.com/cdn-cgi/challenge-platform/x")] * 3
-        + [DocId("wsp:rfc/youtube.fuzzy.replayweb.page/embed/x")]
-        + [DocId("wsp:rfc/9110")]
-    )
+    left = iter(draws)
+    drawn: list[str] = []
 
     def random_doc(**_: object) -> DocId:
-        return next(draws)
+        drawn.append(next(left))
+        return DocId(drawn[-1])
 
     def title(did: str) -> str:
         return "a title"
 
     monkeypatch.setattr(lib.catalog, "random_doc", random_doc)
     monkeypatch.setattr(lib, "title", title)
+    return app, drawn
+
+
+def test_random_skips_a_crawls_captures_of_site_machinery(monkeypatch: pytest.MonkeyPatch) -> None:
+    """2026-10-19 audit: half the random pages of the Cloudflare Learning Center were its crawler's
+    captures of Cloudflare challenges (.../cdn-cgi/challenge-platform/...), which open as Not Found."""
+    app, _ = _drawing(
+        monkeypatch,
+        ["wsp:wikipedia-en-zim/A/challenges.cloudflare.com/cdn-cgi/challenge-platform/x"] * 3
+        + [
+            "wsp:wikipedia-en-zim/A/youtube.fuzzy.replayweb.page/embed/x",
+            "wsp:wikipedia-en-zim/A/Alan_Turing",
+        ],
+    )
     with local_client(app) as c:
-        assert c.get("/v1/random", params={"source": "rfc"}).json()["doc_id"] == "wsp:rfc/9110"
+        got = c.get("/v1/random", params={"source": "wikipedia-en-zim"}).json()["doc_id"]
+    assert got == "wsp:wikipedia-en-zim/A/Alan_Turing"
+
+
+JUNK_DRAWS = [
+    "wsp:wikipedia-en-zim/stackoverflow.com_en_all/users/12936469/hog-rider",  # a profile (data-quality-01)
+    "wsp:wikipedia-en-zim/devhints.io_en_all/disqus.com/embed/comments/?base=default&f=devhints",
+    "wsp:wikipedia-en-zim/gotquestions/printer.gotquestions.net/GeneratePF?articleId=512",
+    "wsp:wikipedia-en-zim/ragajunglism/ragajunglism.org/tag/s-s5/page/3/",
+    "wsp:wikipedia-en-zim/se_en_all/questions/tagged/first-aid_page=3",
+]
+
+
+def test_random_never_opens_a_page_that_is_not_a_document(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Trawl 2026-11-10, data-quality 01 and 04: 18 of 49 random draws from Stack Exchange were user
+    profiles and all three from devhints were Disqus frames. Random had a list of its own, shorter
+    than the one search drops results by; now both ask the library's one rule."""
+    app, drawn = _drawing(monkeypatch, [*JUNK_DRAWS, "wsp:wikipedia-en-zim/A/Alan_Turing"])
+    with local_client(app) as c:
+        got = c.get("/v1/random", params={"source": "wikipedia-en-zim"}).json()["doc_id"]
+    assert got == "wsp:wikipedia-en-zim/A/Alan_Turing"
+    assert len(drawn) == len(JUNK_DRAWS) + 1
+
+
+def test_the_start_pages_random_page_is_a_document_too(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The start page drew its "random page" with no check at all (review of plan B, P1)."""
+    # the first draw is the featured page's (no precomputed pick in the sample), then the random one's
+    app, _ = _drawing(monkeypatch, [*JUNK_DRAWS, "wsp:rfc/9110", *JUNK_DRAWS, "wsp:wikipedia-en-zim/A/Bombe"])
+    with local_client(app) as c:
+        portal = Portal.model_validate(c.get("/v1/portal").json())
+    assert portal.random is not None
+    assert portal.random.doc_id == "wsp:wikipedia-en-zim/A/Bombe"
+
+
+def test_random_gives_up_on_a_source_of_nothing_but_such_pages(monkeypatch: pytest.MonkeyPatch) -> None:
+    app, drawn = _drawing(monkeypatch, [JUNK_DRAWS[0]] * 50)
+    with local_client(app) as c:
+        r = c.get("/v1/random", params={"source": "wikipedia-en-zim"})
+    assert (r.status_code, r.json()["error"]["code"]) == (404, "empty")
+    assert len(drawn) == 20  # bounded: never a scan
+
+
+def test_the_same_ids_elsewhere_are_documents(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Only in a ZIM source is a native id an entry path: an RFC named like a profile or like a
+    crawler's capture is an RFC. Random's own list was a search of any source's id."""
+    for native in ("users/12936469/hog-rider", "notes/cdn-cgi/trace", "player.vimeo.com/video/1"):
+        app, _ = _drawing(monkeypatch, [f"wsp:rfc/{native}"])
+        with local_client(app) as c:
+            assert c.get("/v1/random", params={"source": "rfc"}).json()["doc_id"] == f"wsp:rfc/{native}"
+
+
+def test_search_random_and_whats_new_drop_the_same_pages() -> None:
+    """Review of plan B, P1 item 2 ("the consumers do not apply one rule"): one answer per id from the
+    search filter, the library's rule that Random and What's New ask, and the refine's rule."""
+    from wsp_api.searching import Searcher
+    from wsp_api.views import Library
+    from wsp_core.listing import junk_rule
+    from wsp_core.model import ChangeKind, ChangeRecord, SearchHit
+
+    site = replace(
+        SAMPLE_SOURCES[0],
+        id="kiwix-example-org",
+        raw={"access": {"adapter": "kiwix-opds", "selector": {"name": "example.org_en_all"}}},
+    )
+    services = replace(sample_services(), sources=(*SAMPLE_SOURCES, site))
+    lib = Library(services)
+    searcher = Searcher(lib)
+    cases = {
+        # the sample bundle ("<book>/<entry path>")
+        "wsp:wikipedia-en-zim/stackoverflow.com_en_all/users/12936469/hog-rider": True,
+        "wsp:wikipedia-en-zim/stackoverflow.com_en_all/questions/1/why": False,
+        "wsp:wikipedia-en-zim/wikem_en_all/Portal:Categories": False,
+        "wsp:wikipedia-en-zim/wikivet/Category:Nocardia_species": False,
+        "wsp:wikipedia-en-zim/A/youtube.fuzzy.replayweb.page/embed/v1": True,
+        # a single crawled site: the first segment is its host, not a book
+        "wsp:kiwix-example-org/example.org/users/12/x": False,
+        "wsp:kiwix-example-org/example.org/questions/tagged/python": False,
+        "wsp:kiwix-example-org/example.org/tag/news/": True,
+        "wsp:kiwix-example-org/disqus.com/embed/comments/?base=default": True,
+        # not a ZIM source
+        "wsp:rfc/users/12936469/hog-rider": False,
+    }
+    for doc_id, junk in cases.items():
+        source_id, _, native = doc_id.removeprefix("wsp:").partition("/")
+        rule = junk_rule(services.source(source_id))
+        assert searcher.is_listing(SearchHit(DocId(doc_id), 1.0, "x")) is junk, doc_id
+        assert lib.junk.is_junk(doc_id) is junk, doc_id
+        assert (rule is not None and rule.is_junk(native)) is junk, doc_id
+    services.changes.publish(
+        [ChangeRecord(DocId(d), ChangeKind.ADDED, SAMPLE_GEN_2, None, "h") for d in cases]
+    )
+    with local_client(create_app(services)) as c:
+        recent = RecentChanges.model_validate(c.get("/v1/changes/recent", params={"limit": 50}).json())
+    listed = {x.doc_id for x in recent.items}
+    assert {d for d in cases if d in listed} == {d for d, junk in cases.items() if not junk}
 
 
 def test_pages_of_a_navigational_query_slice_one_list(browse: httpx.Client) -> None:

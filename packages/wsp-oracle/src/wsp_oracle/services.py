@@ -132,6 +132,7 @@ def build_oracle(
     resolve: Resolver | None = None,
     site_words: Mapping[str, Sequence[str]] | None = None,
     content_hashes: ContentHashes | None = None,
+    is_junk: Callable[[str], bool] | None = None,
 ) -> OracleServices:
     """Build the Oracle from the full layered config (reads ``[oracle]`` and ``[index]``).
 
@@ -140,7 +141,8 @@ def build_oracle(
     id -> words): together they name the sites the router recognizes (``Router.from_sources``).
     ``content_hashes`` (``ParquetDocumentStore.content_hashes``) lets the Oracle collapse duplicate
     records of one document (read from ``index.root``'s Refinery when the lexical index is opened here
-    too); without it no hit is collapsed.
+    too); without it no hit is collapsed. ``is_junk`` (by document id): the library's rule of
+    pages that are not documents (:meth:`wsp_core.listing.JunkRules.is_junk`), for the title pins.
     """
     section = cfg.get("oracle", {})
     ocfg = OracleConfig.from_mapping(cast(Mapping[str, Any], section) if isinstance(section, Mapping) else {})
@@ -214,6 +216,7 @@ def build_oracle(
         budget_ms=ocfg.budget_ms,
         content_hashes=content_hashes,
         source_weights=ocfg.source_weights,
+        is_junk=is_junk,
     )
     return OracleServices(
         config=ocfg,

@@ -31,6 +31,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
 from wsp_core.config import load_config
+from wsp_core.listing import JunkRules
 from wsp_core.model import SourceSpec, SourceStatus
 from wsp_core.ports import Catalog, ChangeFeed, Fetcher, Signer, SourceAdapter
 
@@ -698,6 +699,7 @@ def build_services(cfg: Mapping[str, Any], lay: Layout) -> Services:
             lexical=open_index(cfg, specs, documents=documents),
             sources=[s.id for s in live],
             content_hashes=documents.content_hashes,
+            is_junk=JunkRules.of(live).is_junk,  # the rule the API drops results by (Library.junk)
         )
         return Services(
             index=oracle.index,

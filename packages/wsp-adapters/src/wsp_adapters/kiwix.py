@@ -72,7 +72,7 @@ from wsp_adapters.html_text import html_to_text
 from wsp_core import fcc, mindtouch, nautilus, youtubezim
 from wsp_core.errors import FetchError, OwnerActionRequiredError
 from wsp_core.ids import content_hash, make_doc_id
-from wsp_core.listing import is_bot_wall_page, skip_paths, skip_regex
+from wsp_core.listing import JunkRule, is_bot_wall_page, prefixes_books, rules_stamp, skip_paths
 from wsp_core.metalink import parse_metalink
 from wsp_core.model import (
     Checksum,
@@ -400,10 +400,11 @@ def prefix_books(spec: SourceSpec) -> bool:
     """
     pinned = access(spec).get("prefix_books")
     if pinned is None:
-        return not Selector.from_spec(spec).single_book
-    if not isinstance(pinned, bool):
+        Selector.from_spec(spec)  # a source without a usable selector is refused here, as ever
+    elif not isinstance(pinned, bool):
         raise ValueError(f"{spec.id}: access.prefix_books must be true or false")
-    return pinned
+    # Decided in wsp_core.listing, where the rule that reads these ids (JunkRule) decides it too.
+    return prefixes_books(access(spec))
 
 
 class KiwixOpdsAdapter:
@@ -519,6 +520,10 @@ class KiwixOpdsAdapter:
 
     def documents(self, ctx: Ctx, generation_dir: Path) -> Iterator[DocRecord]:
         return (e for e in self.entries(ctx, generation_dir) if isinstance(e, DocRecord))
+
+    def refine_stamp(self, spec: SourceSpec) -> str:
+        """The rule a refine of ``spec`` runs under (:func:`refine_stamp`); the indexer seals it."""
+        return refine_stamp(spec)
 
     def content(self, ctx: Ctx, generation_dir: Path) -> dict[str, Path]:
         """The generation's ZIMs by book key, in it or in earlier generations (:func:`bundle_content`)."""
@@ -758,9 +763,23 @@ class ZimParams:
     skip: str = ""  # regex of entry paths that are not documents (listing pages)
 
 
+REFINE_RECIPE = 1
+"""What this adapter writes for a given ZIM, as a number: raise it with every change that gives the
+same archive other documents (a language, a title, a source link, a page left out by its text), so
+the sources refined before the change are listed as stale (:func:`refine_stamp`, ``wsp index stale``).
+A change of the patterns needs no bump: they are in the stamp themselves."""
+
+
 def skip_pattern(spec: SourceSpec) -> str:
-    """One regex (full match) of the entry paths a source's refine leaves out (:mod:`wsp_core.listing`)."""
-    return skip_regex(skip_paths(access(spec)))
+    """One regex (full match) of the entry paths a source's refine leaves out: its rule's
+    (:class:`wsp_core.listing.JunkRule`), the one search and Random ask."""
+    return JunkRule.of(access(spec)).regex
+
+
+def refine_stamp(spec: SourceSpec) -> str:
+    """The rule ``spec`` is refined under today (:func:`wsp_core.listing.rules_stamp`): its patterns
+    and :data:`REFINE_RECIPE`. Written into the seal of its refined copy."""
+    return rules_stamp(skip_paths(access(spec)), REFINE_RECIPE)
 
 
 def book_name(archive: Archive, path: Path) -> str:
@@ -854,10 +873,10 @@ def _mindtouch_page(zim: Path, path: str, stub: bytes) -> str | None:
 def _read_html(task: _HtmlTask) -> list[DocRow]:
     """Worker: the documents of one run of clusters, as :func:`doc_row` tuples (separate process)."""
     p = task.params
-    skip = re.compile(p.skip) if p.skip else None
+    rule = JunkRule(p.skip, bundle=False)  # asked with the entry path: the book prefix is added below
     out: list[DocRow] = []
     for blob in zimscan.read_clusters(task.clusters):
-        if not _stable(blob.path) or (skip is not None and skip.fullmatch(blob.path)):
+        if not _stable(blob.path) or rule.is_junk_path(blob.path):
             continue
         native_id = p.prefix + blob.path
         page = _mindtouch_page(task.clusters.scan.zim, blob.path, blob.content)

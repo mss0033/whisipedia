@@ -480,6 +480,28 @@ def cmd_index_catalog(args: argparse.Namespace, out: TextIO) -> int:
     return 0
 
 
+def cmd_index_stale(args: argparse.Namespace, out: TextIO) -> int:
+    """List the sources refined under another rule than today's (:mod:`wsp_cli.stale`), fewest
+    documents first. Read-only: no lock, no index, nothing written. Exit 0 whatever it lists."""
+    from wsp_cli.stale import stale_sources, write_table
+
+    lay, cfg, specs = _context(args)
+    vault = _vault(cfg, lay, specs, writable=False)
+    found = stale_sources(
+        specs,
+        bootstrap.load_adapters(),
+        bootstrap.paths(cfg).refinery,
+        vault.current,
+        count=bool(args.count),
+        only=[args.source] if args.source else (),
+    )
+    if args.json:
+        out.write(json.dumps([s.to_json() for s in found], indent=1) + "\n")
+    else:
+        write_table(found, out)
+    return 0
+
+
 def cmd_index_rank(args: argparse.Namespace, out: TextIO) -> int:
     """Recompute only the link-analysis static rank (PageRank) and what depends on it."""
     from wsp_index.linkrank import RankConfig

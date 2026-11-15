@@ -161,7 +161,8 @@ class _Server:
         if op == "count":  # opens the archive (kept open) and answers its article count
             return page_count(self.cache.get(str(args[0])))
         if op == "random":
-            found = random_article(self.cache.get(str(args[0])))
+            skip = args[2] if len(args) > 2 else None  # the source's pattern of pages that are no documents
+            found = random_article(self.cache.get(str(args[0])), None if skip is None else str(skip))
             return None if found is None else list(found)
         if op == "ping":
             return os.getpid()

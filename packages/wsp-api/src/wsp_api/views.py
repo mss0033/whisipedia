@@ -42,6 +42,7 @@ from wsp_api.zim import BookIndex, ZimAssetStore
 from wsp_api.zimpool import ZimProcessPool
 from wsp_api.zimread import InProcessZimReader, ZimReader, ZimUnavailable
 from wsp_core.ids import DocId, InvalidDocIdError, make_doc_id, parse_doc_id
+from wsp_core.listing import JunkRules
 from wsp_core.model import (
     Artifact,
     ChangeRecord,
@@ -118,6 +119,9 @@ class Library:
         self.s = services
         self.settings = settings
         self.catalog: Catalog = services.catalog or FeedCatalog(services.changes)
+        # Pages that are not documents (:mod:`wsp_core.listing`): the one rule search, Random, the start
+        # page and What's New ask, so a page hidden from one is hidden from all.
+        self.junk = JunkRules(services.source)
         self.state = LibraryState(
             vault=services.vault,
             specs=services.sources,
@@ -277,7 +281,10 @@ class Library:
         current = self.state.snapshot().source(source_id).current
         if current is None:
             return None
-        found = self.zim.random(source_id, current.generation_id)
+        # The archive's reader has the file, not the registry: it is handed the source's own rule (its
+        # pattern of entry paths), so its draw is decided as the refine and search decide.
+        rule = self.junk.rule(source_id)
+        found = self.zim.random(source_id, current.generation_id, None if rule is None else rule.regex)
         if found is None:
             return None
         native, title = found

@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 
 from wsp_core.ids import content_hash, make_doc_id
-from wsp_core.model import DocRecord, SearchHit
+from wsp_core.model import DocRecord, SearchHit, SourceSpec, SourceStatus, Tier
 from wsp_oracle import devices
 from wsp_oracle.config import DEFAULT_EMBED_MODEL, DEFAULT_MODELS_DIR, DEFAULT_RERANK_MODEL
 
@@ -28,6 +28,22 @@ def doc(source: str, native: str, title: str, text: str) -> DocRecord:
         license="CC0-1.0",
         text=text,
         content_hash=content_hash(text),
+    )
+
+
+def zim_source(source: str, **access: object) -> SourceSpec:
+    """A registry entry of a ZIM source: what the library's rule of pages that are not documents
+    (:class:`wsp_core.listing.JunkRules`) is worked out from."""
+    return SourceSpec(
+        id=source,
+        name=source,
+        tier=Tier.T1,
+        status=SourceStatus.ACTIVE,
+        license="CC0-1.0",
+        legal_basis="open-license",
+        domain=("test",),
+        adapter="kiwix-opds",
+        raw={"id": source, "access": {"adapter": "kiwix-opds", **access}},
     )
 
 

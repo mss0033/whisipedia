@@ -33,7 +33,7 @@ import numpy.typing as npt
 import pyarrow as pa
 import pyarrow.compute as _pc
 
-from wsp_core.listing import is_default_listing
+from wsp_core.listing import JunkRules
 from wsp_core.ports import Embedder
 from wsp_index import RefineryReader
 from wsp_index.refinery import configured_root, current_generation, generation_dir
@@ -110,15 +110,25 @@ PROSE_LETTER_SHARE = 0.45
 MIN_DOC_WORDS = 40
 
 
-def worth_a_vector(doc_id: str, title: str, text: str, min_words: int = MIN_DOC_WORDS) -> bool:
-    """A document with something to say: at least ``min_words`` words beyond its title, and not
-    a listing or resource page (:func:`wsp_core.listing.is_default_listing`). Pages with next to no
+def worth_a_vector(
+    doc_id: str,
+    title: str,
+    text: str,
+    min_words: int = MIN_DOC_WORDS,
+    *,
+    is_junk: Callable[[str], bool] | None = None,
+) -> bool:
+    """A document with something to say: at least ``min_words`` words beyond its title, and not a
+    page the library's rule says is no document (``is_junk``, by document id:
+    :meth:`wsp_core.listing.JunkRules.is_junk`, the rule search, Random and the refine ask; before the
+    trawl of 2026-11-10 the embedder tried its own reading of the default list on every source of
+    any adapter). Pages with next to no
     text embed near every short query: MDWiki's templates ("Reflist", "Main other": the title, "
     Documentation [create] [purge]" and the site's footer, 30 words) and Appropedia's file pages (the
     wiki's menus) were the nearest passages to "running fix", and Bowditch fell out of the results
     (2026-10-16). Left out, they are recorded with no passages, so a later run does not read them
     again; lexical search still finds them."""
-    if is_default_listing(doc_id.partition("/")[2]):
+    if is_junk is not None and is_junk(doc_id):
         return False
     return len(text.split()) - len(title.split()) >= min_words
 
@@ -167,6 +177,7 @@ def _produce(
     batch_docs: int,
     langs: frozenset[str] | None = None,
     min_words: int = MIN_DOC_WORDS,
+    is_junk: Callable[[str], bool] | None = None,
 ) -> None:
     """Per part: read only ids, hashes and languages; skip unchanged documents; read and chunk the
     rest (title and text of their row groups only) in this thread (~48k chunks/s on one core)."""
@@ -200,7 +211,7 @@ def _produce(
                 for r in table.to_pylist():
                     doc_id, title, text = str(r["doc_id"]), str(r["title"]), str(r["text"])
                     chunks: tuple[Chunk, ...] = ()
-                    if worth_a_vector(doc_id, title, text, min_words):
+                    if worth_a_vector(doc_id, title, text, min_words, is_junk=is_junk):
                         pairs = _chunk_one(title, text, words, max_chunks, wiki)
                         numbered = [
                             Chunk(make_chunk_id(doc_id, n), doc_id, n, title, sec, txt)
@@ -239,6 +250,7 @@ def embed_generation(
     limit: int | None = None,
     langs: frozenset[str] | None = None,
     min_words: int = MIN_DOC_WORDS,
+    is_junk: Callable[[str], bool] | None = None,
     progress: Callable[[EmbedStats], None] | None = None,
     progress_every_s: float = 10.0,
 ) -> EmbedStats:
@@ -248,7 +260,10 @@ def embed_generation(
     only make rows and ids durable, so an interrupted run loses at most that much and resumes.
     With ``limit`` only the first ``limit`` documents are considered and nothing is deleted; with
     ``langs`` only documents of those languages are embedded or removed. A document with fewer than
-    ``min_words`` words beyond its title gets no vectors (:func:`worth_a_vector`).
+    ``min_words`` words beyond its title gets no vectors (:func:`worth_a_vector`), nor does a page
+    ``is_junk`` names (by document id; the library's rule, :class:`wsp_core.listing.JunkRules`): it is
+    recorded with no passages, and one embedded by an earlier run loses its passages when its
+    content hash changes or the store is rebuilt.
     """
     total = limit or count_docs(reader, langs)
     stats = EmbedStats(source_id=source_id, generation_id=generation_id, total_docs=total)
@@ -264,6 +279,7 @@ def embed_generation(
             "batch_docs": batch_docs,
             "langs": langs,
             "min_words": min_words,
+            "is_junk": is_junk,
         },
         daemon=True,
         name="embed-producer",
@@ -341,6 +357,30 @@ def _find_config_dir() -> Path:
     return here / "config"
 
 
+def _junk_rules(cfg: Mapping[str, Any], config_dir: Path, registry: Path | None) -> JunkRules:
+    """The library's rule of pages that are not documents, from the registry: ``registry`` if given,
+    else ``[registry] path``/``schema`` of the config, else ``registry/sources.yaml`` beside the
+    config directory; with the local overlay (``[curator] overlay``, else
+    ``<config>/registry.local.yaml``), as the CLI reads it (``wsp_cli.bootstrap.load_sources``)."""
+    from wsp_core.registry import load_registry
+
+    def section(name: str) -> Mapping[str, Any]:
+        value = cfg.get(name, {})
+        return cast(Mapping[str, Any], value) if isinstance(value, Mapping) else {}
+
+    reg = section("registry")
+    path = registry or Path(str(reg.get("path") or config_dir.parent / "registry" / "sources.yaml"))
+    schema = Path(str(reg.get("schema") or path.parent / "schema" / "source.schema.json"))
+    overlay = section("curator").get("overlay")
+    return JunkRules.of(
+        load_registry(
+            path,
+            schema,
+            overlay=Path(str(overlay)).expanduser() if overlay else config_dir / "registry.local.yaml",
+        )
+    )
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     from wsp_core.config import load_config
     from wsp_oracle.config import OracleConfig
@@ -362,10 +402,18 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--langs", default="", help="comma-separated language codes to embed (default: all)")
     ap.add_argument("--batch-chunks", type=int, default=4096)
     ap.add_argument("--device", default="", help="override oracle.embedder.device")
+    ap.add_argument(
+        "--registry",
+        type=Path,
+        default=None,
+        help="registry file (default: [registry] path, else registry/sources.yaml beside the config "
+        "directory); it says which pages of a ZIM source are not documents",
+    )
     args = ap.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
 
-    raw = load_config(args.config_dir or _find_config_dir())
+    config_dir = args.config_dir or _find_config_dir()
+    raw = load_config(config_dir)
     section = raw.get("oracle", {})
     ocfg = OracleConfig.from_mapping(cast(Mapping[str, Any], section) if isinstance(section, Mapping) else {})
     index = raw.get("index", {})
@@ -381,6 +429,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     sources = [s for s in (args.sources.split(",") if args.sources else ocfg.dense_sources) if s]
     if not sources:
         print("no sources: pass --sources or set oracle.dense_sources", file=sys.stderr)
+        return 2
+    try:
+        junk = _junk_rules(raw, config_dir, args.registry)
+    except (OSError, ValueError) as exc:
+        # Never embed without the rule: the pages it names (three in ten of Stack Exchange's) would
+        # get vectors, and nothing removes them until their text changes.
+        print(f"cannot read the registry ({exc}); pass --registry", file=sys.stderr)
         return 2
     embedder = open_embedder(ocfg, device=args.device or None)
     store = open_vector_store(ocfg, index_root, dimensions=embedder.dimensions, path=args.vectors)
@@ -405,6 +460,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 batch_chunks=args.batch_chunks,
                 limit=args.limit,
                 langs=frozenset(x for x in args.langs.split(",") if x) or None,
+                is_junk=junk.is_junk,
                 progress=lambda s: log.info(s.line()),
             )
             log.info(

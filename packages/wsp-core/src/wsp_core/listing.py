@@ -1,17 +1,44 @@
-"""Listing pages of ZIM archives: indexes of other pages, never content.
+"""Pages of ZIM archives that are not documents: one rule, read by everything that lists pages.
 
 Stack Exchange archives hold one page per tag and per page of every list ("questions/tagged/first-aid",
-"questions_page=10", "users_page=3"); iFixit's hold a profile page per user ("User/1554889/einstein").
-The Kiwix refine leaves them out (``wsp_adapters.kiwix``) and the search API drops any that an older
-refine kept, with the same rule. ``access.skip_paths`` in the registry replaces the default per source.
+"questions_page=10", "users_page=3") and one per user ("users/12936469/hog-rider": a name and a join
+date, about three in ten of the 46.9 M pages); iFixit's hold a profile page per user
+("User/1554889/einstein"); a web archive keeps third-party frames and print copies as pages.
+
+**One rule** (:class:`JunkRule`, one per source, from :func:`junk_rule`): a full match of the *entry
+path inside its book* against the source's patterns (``access.skip_paths`` in the registry, else
+:data:`DEFAULT_SKIP_PATHS`). The Kiwix refine leaves such a page out; search, the Oracle's title pins,
+the embedder, Random (the catalog's and the ZIM's own), the start page and What's New drop one that
+an older refine kept. They all ask the same object, so they cannot drift apart again (trawl
+2026-11-10, data-quality 01/04: Random had its own shorter list, and search also tried an id with its
+first segment removed for *every* source, which in a single crawled site is the host, not a book).
+A bundle's native id is ``<book>/<entry path>`` (:func:`prefixes_books`); only there is the first
+segment taken off.
+
+Every pattern was measured on the real Refinery before it was added (ops note ``P1-dry-run.md`` of the
+same trawl): a pattern acts in the adapter at the next routine refine of every ZIM source, so one that
+matches real documents deletes them.
+
+:func:`rules_stamp` names the rule a source was refined under (in the seal of its refined copy), so
+the library can list the sources an older rule refined (``wsp index stale``).
+
 A crawler's capture of a bot check (:func:`is_bot_wall`) is found by its text and left out the same way.
 """
 
 from __future__ import annotations
 
+import hashlib
 import html as htmllib
+import json
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+from functools import lru_cache
+from typing import cast
+
+from wsp_core.model import SourceSpec
+
+ZIM_ADAPTER = "kiwix-opds"  # the adapter whose native ids are ZIM entry paths: the rule is for its sources
 
 DEFAULT_SKIP_PATHS: tuple[str, ...] = (
     r"(?:questions|users|tags|badges|unanswered)_page=\d+",
@@ -34,26 +61,48 @@ DEFAULT_SKIP_PATHS: tuple[str, ...] = (
     r"(?:www\.)?youtube(?:-nocookie)?\.com/embed/.*",
     r"docs\.google\.com/.+/pubchart.*",
     r"[^?]+/media/oembed\?.*",  # Drupal's embedded-video frame
+    # --- trawl 2026-11-10 (data-quality 01, 04, 13). Each was counted per source on the real Refinery
+    # and forty matches of each read by eye before it was added (P1-dry-run.md); the numbers are
+    # documents of the copies refined before it. A pattern that starts with a host's name matches
+    # only what a crawl stored under that host. The three that start with *any* host-like segment
+    # (tag archives, search results, cdn-cgi) could also match a book whose first path segment has a
+    # dot ("node.js/tag/x/" in DevDocs) or a site that keeps real pages at such an address
+    # ("git-scm.com/tag/v2.0/"): none does in today's 129 sources, and a new source whose pages they
+    # would take needs its own ``access.skip_paths``.
+    # Stack Exchange (sotoki) user profiles, "users/12936469/hog-rider": a name, a reputation and a
+    # join date. About 14 M of the source's 46.9 M documents; "User Hog Rider" led its own search.
+    # A question's author link still opens the profile, from the ZIM (``Library.exists``).
+    r"users/\d+(?:/[^/]*)?",
+    # Comment and login frames: "We were unable to load Disqus" was 489 of devhints' 836 documents
+    # and all three random draws; the Army's sign-on page 1,303 of armypubs'.
+    r"(?:[^/]+\.)?disqus\.com/.*",
+    r"federation\.eams\.army\.mil/.*",
+    r"www\.instagram\.com/.*",
+    r"open\.spotify\.com/embed/.*",
+    r"trinket\.io/embed/.*",  # "This Trinket is no longer available"
+    r"[^/]+\.cloudflarestream\.com/[^/]+/iframe.*",
+    r"iframe\.videodelivery\.net/.*",
+    r"announcekit\.(?:app|co)/.*",  # a "what's new" widget's POST captures: 276 empty pages of thalesdoc
+    r"js\.driftt\.com/.*",  # "Drift Widget", a chat frame: 158 more
+    # Random's own list named these two until this trawl (``zimread.NOT_A_PAGE``, a search of the
+    # path); as full matches they name no document of today's Refinery that the rule did not name.
+    r"[a-z0-9.-]+\.[a-z]{2,}/cdn-cgi/.*",  # Cloudflare's challenge and e-mail-protection pages
+    r"[^?]+/oembed\?.*",  # an oEmbed answer (it has a query); a page about oEmbed has none
+    # Print copies of pages held beside them: gotquestions' 10,365 (of 21,482 documents; the copy
+    # was hit 1 and the article hit 2), armypubs' 17,383 (each has its Details.aspx twin).
+    r"printer\.gotquestions\.net/.*",
+    r"armypubs\.army\.mil/ProductMaps/PubForm/Details_Printer\.aspx\?.*",
+    # A site's own listings: tag archives at its root (WordPress, Ghost: cheatography's 10,230), its
+    # search results ("You searched for Malhar"), and a directory index sorted another way (Apache's
+    # "?C=N;O=D": 37,312 of mutopia's pages; the index itself stays).
+    r"[a-z0-9.-]+\.[a-z]{2,}/tag/[^/]+/(?:page/\d+/)?",
+    r"[a-z0-9.-]+\.[a-z]{2,}/(?:[a-z]{2}/)?(?:page/\d+/)?\?s=.*",  # at its root or a language's
+    r"[^?]+/\?C=[NMSD];O=[AD]",
+    # Not here, on purpose (review of plan B, P1): MediaWiki's "Category:", "Portal:", "File:",
+    # "Talk:" and "Special:" (WikiVet, ProofWiki and Gentoo write articles on Category pages; the
+    # others are content or matched nothing), and any rule by host alone ("not the book's main
+    # host"): crawls span hosts on purpose, and DevDocs' "java.base/..." only looks like one.
 )
-
-
-# Web-archive ZIMs (warc2zim) keep a placeholder for each embedded player the crawl could not capture:
-# ``youtube.fuzzy.replayweb.page/embed/<id>`` is a page that reads "YouTube" and holds no video. They
-# are not content; feeds and listings leave them out and the reader says what they are (field exam
-# 2026-10-14: the newest What's New item was one).
-REPLAY_STUB = re.compile(
-    r"(?:^|/)(?:"
-    r"[^/]*\.fuzzy\.replayweb\.page/"  # warc2zim's placeholder for a player it could not capture
-    r"|(?:www\.)?google\.[a-z.]+/maps(?:/d)?/embed"  # an embedded map frame (no map offline)
-    r"|(?:www\.)?youtube(?:-nocookie)?\.com/embed/"
-    r"|player\.vimeo\.com/video/"
-    r")"
-)
-
-
-def is_replay_stub(native_id: str) -> bool:
-    """A web archive's placeholder for an embedded player it did not capture."""
-    return REPLAY_STUB.search(native_id) is not None
 
 
 # A crawler's capture of a bot check in place of the page it asked for: the FAS Military Medicine
@@ -103,7 +152,7 @@ def is_bot_wall_page(page: bytes) -> bool:
 
 
 def skip_paths(access: Mapping[str, object]) -> tuple[str, ...]:
-    """The source's listing-path patterns (full match against an entry path inside its book)."""
+    """The source's patterns (each a full match against an entry path inside its book)."""
     raw = access.get("skip_paths")
     if raw is None:
         return DEFAULT_SKIP_PATHS
@@ -121,11 +170,114 @@ def skip_regex(patterns: Sequence[str]) -> str:
     return "|".join(f"(?:{p})" for p in patterns)
 
 
-_DEFAULT = re.compile(skip_regex(DEFAULT_SKIP_PATHS))
+def _str_list(value: object) -> tuple[str, ...]:
+    if value is None:
+        return ()
+    if isinstance(value, str):
+        return (value,)
+    if isinstance(value, list | tuple):
+        return tuple(str(x) for x in cast(Sequence[object], value))
+    return (str(value),)
 
 
-def is_default_listing(native_id: str) -> bool:
-    """A page the default rule leaves out (a bundle's native id is ``<book>/<entry path>``), for a
-    consumer that does not read the registry: the embedder."""
-    inner = native_id.partition("/")[2]
-    return bool(_DEFAULT.fullmatch(native_id) or (inner and _DEFAULT.fullmatch(inner)))
+def prefixes_books(access: Mapping[str, object]) -> bool:
+    """Whether a ZIM source's native ids are ``<book>/<entry path>`` (a bundle) and not the entry
+    path alone (one book): ``access.prefix_books`` when the registry pins it, else the selector's
+    shape (one name and no category or tag is one book). The Kiwix adapter names its documents by
+    this very function (``wsp_adapters.kiwix.prefix_books``), so the rule and the ids cannot disagree."""
+    pinned = access.get("prefix_books")
+    if isinstance(pinned, bool):
+        return pinned
+    raw = access.get("selector")
+    sel: Mapping[str, object] = cast(Mapping[str, object], raw) if isinstance(raw, Mapping) else {}
+    names = _str_list(sel.get("name")) + _str_list(sel.get("names"))
+    return not (len(names) == 1 and sel.get("category") is None and sel.get("tag") is None)
+
+
+@lru_cache(maxsize=256)
+def _compiled(regex: str) -> re.Pattern[str]:
+    return re.compile(regex)
+
+
+@dataclass(frozen=True, slots=True)
+class JunkRule:
+    """Which pages of one ZIM source are not documents. Plain data (it crosses to the refine's worker
+    processes); the compiled pattern is shared per process."""
+
+    regex: str  # one full-match regex of entry paths (:func:`skip_regex`)
+    bundle: bool  # native ids are "<book>/<entry path>"
+
+    @classmethod
+    def of(cls, access: Mapping[str, object]) -> JunkRule:
+        """The rule of a ZIM source with this registry ``access`` block."""
+        return cls(skip_regex(skip_paths(access)), prefixes_books(access))
+
+    def is_junk_path(self, path: str) -> bool:
+        """``path`` is an entry path inside its book: what the refine reads, and what a ZIM draws."""
+        return bool(self.regex) and _compiled(self.regex).fullmatch(path) is not None
+
+    def is_junk(self, native_id: str) -> bool:
+        """``native_id`` is a document's id within the source (the book name first, in a bundle)."""
+        return self.is_junk_path(native_id.partition("/")[2] if self.bundle else native_id)
+
+
+DEFAULT_RULE = JunkRule(skip_regex(DEFAULT_SKIP_PATHS), bundle=False)
+"""The default patterns over an entry path, for a reader that has a ZIM and no registry entry (a
+random entry drawn in a worker process). Everything else asks :func:`junk_rule`."""
+
+
+def _access(spec: SourceSpec) -> Mapping[str, object]:
+    raw = spec.raw.get("access")
+    return cast(Mapping[str, object], raw) if isinstance(raw, Mapping) else {}
+
+
+def junk_rule(spec: SourceSpec | None) -> JunkRule | None:
+    """The rule of ``spec``, or ``None`` when it is no ZIM source: only there is a native id an entry
+    path (a court's docket number or a PDF's name means something else, and is never matched)."""
+    if spec is None or spec.adapter != ZIM_ADAPTER:
+        return None
+    return JunkRule.of(_access(spec))
+
+
+class JunkRules:
+    """The rule of every source, by document id: what the API, the Oracle and the embedder ask.
+
+    ``source`` looks a source up in the registry (``None``: unknown). A rule is worked out once per
+    source; an unknown source is asked again, so one the registry gains later is not let through
+    for the life of the process."""
+
+    def __init__(self, source: Callable[[str], SourceSpec | None]) -> None:
+        self._source = source
+        self._rules: dict[str, JunkRule | None] = {}
+
+    @classmethod
+    def of(cls, specs: Sequence[SourceSpec]) -> JunkRules:
+        by_id = {s.id: s for s in specs}
+        return cls(by_id.get)
+
+    def rule(self, source_id: str) -> JunkRule | None:
+        if source_id not in self._rules:
+            spec = self._source(source_id)
+            if spec is None:
+                return None
+            self._rules[source_id] = junk_rule(spec)
+        return self._rules[source_id]
+
+    def is_junk(self, doc_id: str) -> bool:
+        """Whether ``doc_id`` (``wsp:<source>/<native id>``) is a page that is not a document."""
+        source_id, _, native = doc_id.removeprefix("wsp:").partition("/")
+        rule = self.rule(source_id)
+        return rule is not None and rule.is_junk(native)
+
+
+def rules_stamp(patterns: Sequence[str], recipe: int) -> str:
+    """The name of the rule a source is refined under: ``r<recipe>-<digest of its patterns>``.
+
+    ``recipe`` is the adapter's own number, raised whenever it writes something else for the same
+    archive (a language, a title, a page left out by its text): a change of patterns or of recipe
+    gives another stamp, and ``wsp index stale`` lists the sources sealed under a different one.
+    A digest per source, not one number for the library: a source with its own ``skip_paths`` is not
+    stale because the default changed, and the stamp is written for ZIM sources only (a bare number in
+    every seal would call every collection stale that the rule never touches)."""
+    body = json.dumps(list(patterns), ensure_ascii=False, separators=(",", ":"))
+    return f"r{recipe}-{hashlib.blake2b(body.encode('utf-8'), digest_size=6).hexdigest()}"

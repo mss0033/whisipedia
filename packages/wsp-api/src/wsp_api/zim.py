@@ -400,13 +400,14 @@ class ZimAssetStore:
             with self._lock:
                 del self._building[key]
 
-    def random(self, source_id: str, generation_id: str) -> tuple[str, str] | None:
+    def random(self, source_id: str, generation_id: str, skip: str | None = None) -> tuple[str, str] | None:
         """``(native id, title)`` of a random article of a single-archive generation (bundles have a
-        Refinery catalog to pick from)."""
+        Refinery catalog to pick from). ``skip``: the source's pattern of entry paths that are not
+        documents (:attr:`wsp_core.listing.JunkRule.regex`); ``None``: the default rule."""
         layout = self.layout(source_id, generation_id)
         if layout is None or layout.single is None:
             return None
-        return self.reader.random(layout.single)
+        return self.reader.random(layout.single, skip)
 
     def open_landing(self, source_id: str, generation_id: str) -> None:
         """Open the archive a single-book generation's landing page is read from, waiting as long as

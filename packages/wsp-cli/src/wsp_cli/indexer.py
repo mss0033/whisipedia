@@ -79,6 +79,7 @@ from wsp_index.linkrank import (
 )
 from wsp_index.refinery import (
     CURRENT_FILE,
+    SEAL_RULES,
     SUCCESS_FILE,
     compose_set,
     current_generation,
@@ -210,6 +211,21 @@ def _write_durably(path: Path, text: str) -> None:
 
 # A language ("en/", "zh-yue/") or ZIM book prefix, or an old-style ZIM namespace ("A/").
 _ID_PREFIX = re.compile(r"^(?:[a-z][a-z0-9._-]*|[A-Z])/")
+
+
+def refine_stamp(adapter: SourceAdapter, spec: SourceSpec) -> str | None:
+    """The rule ``adapter`` refines ``spec`` under today, where it names one (``refine_stamp(spec)``:
+    the Kiwix adapter's patterns of pages that are not documents and its recipe number), else ``None``."""
+    stamp = getattr(adapter, "refine_stamp", None)
+    return str(stamp(spec)) if callable(stamp) else None
+
+
+def refine_seal(adapter: SourceAdapter, spec: SourceSpec) -> dict[str, object]:
+    """What a refine of ``spec`` records in the seal of its copy: the rule it ran under, so
+    ``wsp index stale`` can tell which sources an older rule refined (trawl 2026-11-10: adapter fixes
+    had not reached 120 of 124 Kiwix sources and nothing on disk said which)."""
+    stamp = refine_stamp(adapter, spec)
+    return {} if stamp is None else {SEAL_RULES: stamp}
 
 
 def _alias_title(native_id: str, target: str = "") -> str:
@@ -417,7 +433,9 @@ class Indexer:
         started, n = self.clock(), 0
         with (
             closing(sqlite3.connect(redirects)) as db,
-            RefineryWriter(self.refinery, spec.id, gid, directory=out_dir) as writer,
+            RefineryWriter(
+                self.refinery, spec.id, gid, directory=out_dir, seal=refine_seal(adapter, spec)
+            ) as writer,
         ):
             db.execute("CREATE TABLE redirects (target TEXT NOT NULL, alias TEXT NOT NULL)")
             for doc in self._documents(adapter, ctx, generation_path, db):

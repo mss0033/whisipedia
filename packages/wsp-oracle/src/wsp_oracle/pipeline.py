@@ -21,7 +21,6 @@ from typing import cast
 import numpy as np
 
 from wsp_core.ids import DocId, InvalidDocIdError, content_hash, parse_doc_id
-from wsp_core.listing import is_default_listing
 from wsp_core.model import DocRecord, SearchHit, Suggestion
 from wsp_core.ports import DocSuggester, Embedder, LexicalIndex, Reranker
 from wsp_index import FusionConfig, HybridSearcher
@@ -281,9 +280,13 @@ class OracleSearcher:
         budget_ms: float = 100.0,
         content_hashes: ContentHashes | None = None,
         source_weights: Mapping[str, float] | None = None,
+        is_junk: Callable[[str], bool] | None = None,
     ) -> None:
         """``content_hashes`` (``ParquetDocumentStore.content_hashes``) tells duplicate records from
-        distinct documents that share a title; without it no hit is collapsed."""
+        distinct documents that share a title; without it no hit is collapsed. ``is_junk`` (by
+        document id) is the library's rule of pages that are not documents
+        (:meth:`wsp_core.listing.JunkRules.is_junk`, the one the API drops results by): such a page
+        never takes a title pin. Without it none is known."""
         if (embedder is None) != (vectors is None):
             raise ValueError("embedder and vectors must be given together")
         self.lexical = lexical
@@ -299,6 +302,7 @@ class OracleSearcher:
         self.budget_ms = budget_ms
         self.content_hashes = content_hashes
         self.source_weights = dict(source_weights or {})
+        self.is_junk = is_junk
         self._pool: ThreadPoolExecutor | None = None
         self._pool_lock = threading.Lock()
 
@@ -456,7 +460,7 @@ class OracleSearcher:
         the API drops anyway: an iFixit profile titled "einstein" took the exact-title pin for
         "Einstein" with a reranker score of 0.04, and the article went unpinned (2026-11-05 deep dive)."""
         src = hit.source_id or source_of(hit.doc_id)
-        if is_default_listing(hit.doc_id.removeprefix(f"wsp:{src}/")):
+        if self.is_junk is not None and self.is_junk(hit.doc_id):
             return False
         return self.source_weights.get(src, 1.0) >= 1.0 or src in weight_exempt(query)
 

@@ -34,12 +34,12 @@ from wsp_api.schemas import (
     SourceInfo,
 )
 from wsp_api.views import Library
-from wsp_api.zimread import NOT_A_PAGE, ZimUnavailable
+from wsp_api.zimread import ZimUnavailable
 from wsp_core.ids import DocId, parse_doc_id
 from wsp_core.model import ChangeKind, ChangeRecord, Gap, SourceSpec
 from wsp_core.ports import PortalSource
 
-RANDOM_DRAWS = 20  # catalog picks until one is not a capture of site machinery (zimread.NOT_A_PAGE)
+RANDOM_DRAWS = 20  # catalog picks until one is a document by the library's rule (Library.junk)
 LINK_CHECK_SECONDS = 5.0  # a page's link check answers within this, with what it has checked
 
 # Only images are served from containers: never HTML or scripts at our origin.
@@ -124,6 +124,24 @@ def browse_router(lib: Library) -> APIRouter:
         source_id, native_id = parse_doc_id(did)
         return DocRef(doc_id=did, source_id=source_id, title=title, address=address_of(source_id, native_id))
 
+    def _random_id(sources: Sequence[str] | None, rng: random.Random) -> DocId | None:
+        """A random document of the catalog, drawn again while the draw is a page the library's rule
+        says is no document (``lib.junk``: a profile, a listing, a third-party frame an older refine
+        kept; three in ten of Stack Exchange's pages, trawl 2026-11-10). The id alone decides, so a
+        draw that is thrown away costs no read. ``None``: nothing to draw, or only such pages in
+        :data:`RANDOM_DRAWS` draws. "Random page", the start page's pick and its featured page when
+        no pick was precomputed all draw here."""
+        for _ in range(RANDOM_DRAWS):
+            drawn = lib.catalog.random_doc(sources=sources, rng=rng)
+            if drawn is None:
+                return None
+            if not lib.junk.is_junk(drawn):
+                return drawn
+        return None
+
+    def _random_ref(sources: Sequence[str] | None, rng: random.Random) -> DocRef | None:
+        return doc_ref(_random_id(sources, rng))
+
     # --- Portal ---------------------------------------------------------------------------------
 
     @r.get("/portal", tags=["navigator"], responses=errors(503))
@@ -155,9 +173,9 @@ def browse_router(lib: Library) -> APIRouter:
         pick = portal_source.featured(today, lang=lang) if portal_source is not None else None
         if pick is None:  # no precomputed picks: a random encyclopedia page, fixed for the day
             encyclopedic = [x.id for x in s.sources if sites.kind_of(x) is DocKind.ENCYCLOPEDIA]
-            pick = lib.catalog.random_doc(
-                sources=encyclopedic or None,
-                rng=random.Random(today.toordinal()),  # noqa: S311 - not security
+            pick = _random_id(
+                encyclopedic or None,
+                random.Random(today.toordinal()),  # noqa: S311 - not security
             )
         featured_doc = None if pick is None else s.documents.get(pick)
         featured = (
@@ -189,7 +207,7 @@ def browse_router(lib: Library) -> APIRouter:
                 )
             )
             + [lib.change(c) for c in newest][: 8 - len(news)],
-            random=doc_ref(lib.catalog.random_doc(sources=None, rng=rng)),
+            random=_random_ref(None, rng),
             random_sources=[i.id for i in infos if i.doc_count],
             sites=[i for i in infos if lib.is_readable(i)],
         )
@@ -298,13 +316,7 @@ def browse_router(lib: Library) -> APIRouter:
         if source is not None:
             lib.source(source)
         rng = random.Random(secrets.randbits(64) if seed is None else seed)  # noqa: S311 - not security
-        ref = None
-        for _ in range(RANDOM_DRAWS):  # a crawl's captures of site machinery are drawn again
-            ref = doc_ref(lib.catalog.random_doc(sources=[source] if source else None, rng=rng))
-            if ref is None or not NOT_A_PAGE.search(parse_doc_id(ref.doc_id)[1]):
-                break
-        else:
-            ref = None
+        ref = _random_ref([source] if source else None, rng)
         if ref is None and source is not None:
             ref = lib.random_zim_page(source)  # a site served straight from its ZIM archive
         if ref is None:

@@ -431,7 +431,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.index_root is not None:
         cfg["index"] = {**cast(dict[str, Any], cfg.get("index", {})), "root": str(args.index_root)}
     gold = load_gold(args.gold)
-    oracle = build_oracle(cfg)
+    # The title pins ask the library's rule of pages that are not documents, as the API's do: without
+    # it the evaluation would measure an Oracle no reader is served by.
+    from wsp_oracle.embedbuild import _junk_rules  # pyright: ignore[reportPrivateUsage]
+
+    oracle = build_oracle(cfg, is_junk=_junk_rules(cfg, args.config_dir or _find_config_dir(), None).is_junk)
     base = oracle.searcher
     variants = {
         "lexical": replace_searcher(base, dense=False, rerank=False),
@@ -491,6 +495,7 @@ def replace_searcher(
         passage_text=b.passage_text,
         budget_ms=1e9,
         content_hashes=b.content_hashes,
+        is_junk=b.is_junk,
     )
 
 

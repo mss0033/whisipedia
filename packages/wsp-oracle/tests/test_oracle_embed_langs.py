@@ -6,8 +6,9 @@ from __future__ import annotations
 from dataclasses import replace
 from pathlib import Path
 
-from oracle_helpers import doc
+from oracle_helpers import doc, zim_source
 
+from wsp_core.listing import JunkRules
 from wsp_index import HashingEmbedder, RefineryReader, RefineryWriter
 from wsp_index.refinery import generation_dir
 from wsp_oracle import embedbuild
@@ -90,8 +91,14 @@ def test_pages_with_next_to_nothing_to_say_get_no_vectors(tmp_path: Path) -> Non
         w.write(docs)
     s = ChunkVectorStore(tmp_path / "v", DIMS)
     emb = HashingEmbedder(DIMS)
+    junk = JunkRules.of([zim_source("w", selector={"name": "appropedia_en_all"})]).is_junk
     first = embed_generation(
-        RefineryReader(generation_dir(root, "w", "g1")), s, emb, source_id="w", generation_id="g1"
+        RefineryReader(generation_dir(root, "w", "g1")),
+        s,
+        emb,
+        source_id="w",
+        generation_id="g1",
+        is_junk=junk,
     )
     assert (first.docs_embedded, first.docs_left_out) == (1, 2)
     assert len(s) == 1
@@ -100,14 +107,83 @@ def test_pages_with_next_to_nothing_to_say_get_no_vectors(tmp_path: Path) -> Non
     with RefineryWriter(root, "w", "g2") as w:
         w.write(docs)
     again = embed_generation(
-        RefineryReader(generation_dir(root, "w", "g2")), s, emb, source_id="w", generation_id="g2"
+        RefineryReader(generation_dir(root, "w", "g2")),
+        s,
+        emb,
+        source_id="w",
+        generation_id="g2",
+        is_junk=junk,
     )
     assert (again.docs_unchanged, again.docs_embedded, again.docs_removed) == (3, 0, 0)
     # A page that loses its text loses its vectors.
     with RefineryWriter(root, "w", "g3") as w:
         w.write([*docs[:2], doc("w", "Stub", "Stub", "Stub. Nothing left.")])
     embed_generation(
-        RefineryReader(generation_dir(root, "w", "g3")), s, emb, source_id="w", generation_id="g3"
+        RefineryReader(generation_dir(root, "w", "g3")),
+        s,
+        emb,
+        source_id="w",
+        generation_id="g3",
+        is_junk=junk,
     )
     assert len(s) == 0
     s.close()
+
+
+def test_the_embedder_asks_the_librarys_one_rule(tmp_path: Path) -> None:
+    """Trawl 2026-11-10: a Stack Exchange profile with a long "about me" got vectors (no rule named
+    it), and the embedder read the default list its own way: on every source of any adapter, with
+    the first segment of the id removed (review of plan B, P1 item 2)."""
+    from wsp_oracle.embedbuild import worth_a_vector
+
+    words = "A page that says a good deal about its subject, in forty words or more. " * 6
+    rules = JunkRules.of(
+        [
+            zim_source("stackexchange", selector={"category": "stack_exchange"}),
+            zim_source("kiwix-example-org", selector={"name": "example.org_en_all"}),
+        ]
+    )
+    cases = {
+        "wsp:stackexchange/raspberrypi.stackexchange.com_en_all/users/123900/robert-berger": False,
+        "wsp:stackexchange/raspberrypi.stackexchange.com_en_all/questions/1/why": True,
+        "wsp:kiwix-example-org/example.org/questions/tagged/python": True,  # the host is no book
+        "wsp:kiwix-example-org/example.org/tag/news/": False,
+        "wsp:pdfs/users/5/x": True,  # not a ZIM source: its ids mean something else
+    }
+    for doc_id, worth in cases.items():
+        assert worth_a_vector(doc_id, "A title", words, is_junk=rules.is_junk) is worth, doc_id
+        assert worth_a_vector(doc_id, "A title", "Too short.", is_junk=rules.is_junk) is False
+    # end to end: the profile is recorded with no passages
+    root = tmp_path / "ref"
+    docs = [
+        doc("stackexchange", "so_en_all/users/123900/robert-berger", "User robert.berger", words),
+        doc("stackexchange", "so_en_all/questions/1/why", "Why", words),
+    ]
+    with RefineryWriter(root, "stackexchange", "g1") as w:
+        w.write(docs)
+    s = ChunkVectorStore(tmp_path / "v", DIMS)
+    stats = embed_generation(
+        RefineryReader(generation_dir(root, "stackexchange", "g1")),
+        s,
+        HashingEmbedder(DIMS),
+        source_id="stackexchange",
+        generation_id="g1",
+        is_junk=rules.is_junk,
+    )
+    assert (stats.docs_embedded, stats.docs_left_out) == (1, 1)
+    s.close()
+
+
+def test_the_embed_command_reads_the_rule_from_the_registry() -> None:
+    """``wsp-oracle-embed`` has no library to ask: it reads the registry beside its config directory
+    (or ``--registry``), and refuses to embed without one."""
+    import pytest
+
+    repo = Path(__file__).resolve().parents[3]
+    rules = embedbuild._junk_rules({}, repo / "config", None)  # pyright: ignore[reportPrivateUsage]
+    assert rules.is_junk("wsp:stackexchange/stackoverflow.com_en_all/users/12936469/hog-rider")
+    assert not rules.is_junk("wsp:stackexchange/stackoverflow.com_en_all/questions/1/why")
+    same = embedbuild._junk_rules({}, repo / "nowhere", repo / "registry" / "sources.yaml")  # pyright: ignore[reportPrivateUsage]
+    assert same.is_junk("wsp:stackexchange/stackoverflow.com_en_all/users/12936469/hog-rider")
+    with pytest.raises(FileNotFoundError):
+        embedbuild._junk_rules({}, repo / "nowhere" / "config", None)  # pyright: ignore[reportPrivateUsage]

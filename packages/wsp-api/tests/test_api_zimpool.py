@@ -311,6 +311,73 @@ def test_a_random_page_is_never_a_captured_bot_challenge(tmp_path: Path) -> None
     assert picks <= {("www.ex.org/learning/", "www.ex.org/learning/"), None}
 
 
+def test_a_zims_random_page_is_a_document_by_the_librarys_rule(tmp_path: Path) -> None:
+    """Trawl 2026-11-10: a ZIM's own random page had a list of its own (four hosts and two path
+    fragments); a profile, a comment frame or a print copy opened as often as the archive held them.
+    It asks the default rule on the entry path now, the one the refine leaves pages out by."""
+    from wsp_api.zimread import open_archive, random_article
+
+    items = [("questions/1/why", "text/html", "<p>a question</p>")]
+    items += [(f"users/{i}/someone", "text/html", "<p>1 reputation</p>") for i in range(30)]
+    items += [(f"disqus.com/embed/comments/?t_i={i}", "text/html", "<p>unable to load</p>") for i in range(5)]
+    items += [("printer.gotquestions.net/GeneratePF?articleId=512", "text/html", "<p>a copy</p>")]
+    items += [("example.org/tag/news/page/2/", "text/html", "<p>posts</p>")]
+    items += [("Portal:Panama", "text/html", "<p>a curated page</p>")]
+    archive = open_archive(str(write_zim(tmp_path / "se.zim", "se", items, [])))
+    picks = {random_article(archive) for _ in range(40)}
+    assert picks <= {("questions/1/why", "questions/1/why"), ("Portal:Panama", "Portal:Panama"), None}
+    assert picks - {None}
+
+
+def test_a_zims_random_page_follows_the_sources_own_rule(tmp_path: Path) -> None:
+    """Adversarial review of P1: the worker applied the default rule whatever the source, so a source
+    with its own ``access.skip_paths`` was drawn from by another rule than it is refined and searched
+    by. The library hands the source's pattern down, through the worker processes too."""
+    from wsp_api.testing.fakes import sample_services
+    from wsp_api.views import Library
+    from wsp_api.zimread import InProcessZimReader, open_archive, random_article
+
+    items = [(f"users/{i}/someone", "text/html", "<p>1 reputation</p>") for i in range(20)]
+    items += [(f"drafts/{i}", "text/html", "<p>a draft</p>") for i in range(20)]
+    path = str(write_zim(tmp_path / "own.zim", "own", items, []))
+    archive = open_archive(path)
+    assert {p for p, _ in filter(None, (random_article(archive) for _ in range(40)))} <= {
+        f"drafts/{i}" for i in range(20)
+    }
+    own = {p for p, _ in filter(None, (random_article(archive, "drafts/.*") for _ in range(40)))}
+    assert own
+    assert own <= {f"users/{i}/someone" for i in range(20)}
+    everything = {
+        p.partition("/")[0] for p, _ in filter(None, (random_article(archive, "") for _ in range(80)))
+    }
+    assert everything == {"users", "drafts"}  # ``skip_paths: []``: every page is a document
+    assert InProcessZimReader().random(path, "drafts/.*|users/.*") is None
+    pool = ZimProcessPool(workers=1)
+    try:
+        assert pool.random(path, "drafts/.*|users/.*") is None
+        found = pool.random(path, "drafts/.*")
+        assert found is not None
+        assert found[0].startswith("users/")
+        found = pool.random(path)
+        assert found is not None
+        assert found[0].startswith("drafts/")
+    finally:
+        pool.close()
+    # and the library passes the rule of the source it draws for
+    asked: list[object] = []
+
+    class Zim:
+        def random(self, source_id: str, generation_id: str, skip: str | None = None) -> None:
+            asked.append((source_id, skip))
+
+    lib = Library(sample_services())
+    lib.zim = Zim()  # type: ignore[assignment]
+    assert lib.random_zim_page("wikipedia-en-zim") is None
+    rule = lib.junk.rule("wikipedia-en-zim")
+    assert rule is not None
+    assert asked == [("wikipedia-en-zim", rule.regex)]
+
+
 def test_a_random_page_is_never_a_bot_check_captured_in_a_pages_place(tmp_path: Path) -> None:
     """2026-11-05 deep dive: FAS's Military Medicine archive holds the SF Medical Handbook's part 1 as
     an AWS WAF page at the PDF's own address (no path rule finds it); Random opened it every other

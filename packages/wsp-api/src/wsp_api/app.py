@@ -79,7 +79,6 @@ from wsp_api.zimread import ZimUnavailable
 from wsp_core.activity import ActivityMiddleware
 from wsp_core.errors import TranslationUnavailableError
 from wsp_core.ids import DocId, parse_doc_id
-from wsp_core.listing import is_replay_stub
 from wsp_core.model import Suggestion
 from wsp_core.ports import DocSuggester
 
@@ -496,14 +495,15 @@ def _v1(lib: Library, settings: ApiSettings) -> APIRouter:
     ) -> RecentChanges:
         if source is not None:
             lib.source(source)
-        # Placeholders of uncaptured players are not news (field exam 2026-10-14) and are dropped
-        # before the page is cut. One web-archive release adds thousands of them at once, so the tail
-        # is read further back until the page is full (a cheap index range; capped).
+        # Placeholders of uncaptured players are not news (field exam 2026-10-14), nor is any other page
+        # the library's rule says is no document (``lib.junk``): they are dropped before the page is
+        # cut. One web-archive release adds thousands of them at once, so the tail is read further
+        # back until the page is full (a cheap index range; capped).
         wanted = [source] if source else None
         ask = limit * 4
         while True:
             records, cursor = lib.catalog.recent(limit=ask, sources=wanted)
-            shown = [c for c in records if not is_replay_stub(c.doc_id.partition("/")[2])][:limit]
+            shown = [c for c in records if not lib.junk.is_junk(c.doc_id)][:limit]
             if len(shown) >= limit or len(records) < ask or ask >= RECENT_SCAN_MAX:
                 break
             ask = min(ask * 8, RECENT_SCAN_MAX)

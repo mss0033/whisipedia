@@ -7,7 +7,9 @@ Layout (readable without this code)::
         part-00001.parquet
         _ids.parquet         point-lookup index: blake2b-64(doc_id) -> (part, row_group, row), sorted
         _SUCCESS.json        seal marker, written last: {"format": 1, "docs": n, "parts": k,
-                             "library_links": wsp: links written (since 2026-11-05)}
+                             "library_links": wsp: links written (since 2026-11-05),
+                             "rules": the rule its adapter refined it under, where the adapter
+                             names one (ZIM sources since 2026-11-14; see refine_rules)}
 
 A generation without ``_SUCCESS.json`` is incomplete and is ignored by readers. Every file is
 written as ``*.partial`` and renamed after a read-back check, so a crash never leaves a torn file.
@@ -221,6 +223,23 @@ def library_links(gen_dir: Path) -> int | None:
     return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else None
 
 
+SEAL_RULES = "rules"  # seal key: the rule the adapter refined the copy under (see refine_rules)
+_SEAL_OWN = frozenset({"format", "docs", "parts", "shadowed", "library_links", "members", "written"})
+
+
+def refine_rules(gen_dir: Path) -> str | None:
+    """The rule the seal of ``gen_dir`` says its adapter refined it under (``RefineryWriter(seal=)``;
+    for a ZIM source :func:`wsp_core.listing.rules_stamp`: its patterns of pages that are not
+    documents, and the adapter's recipe number). ``None``: not recorded (sealed before the stamp
+    existed, or by an adapter that names no rule) or unreadable. Compared with the adapter's stamp
+    of today by ``wsp index stale``; nothing else reads it, so an unstamped copy is served as ever."""
+    try:
+        value = json.loads((gen_dir / SUCCESS_FILE).read_text(encoding="utf-8")).get(SEAL_RULES)
+    except (OSError, ValueError, AttributeError):
+        return None
+    return value if isinstance(value, str) and value else None
+
+
 def id_map_dir(map_root: Path, gen_dir: Path) -> Path:
     """Where the id-map sidecar of the sealed ``gen_dir`` lives under a local ``map_root``.
 
@@ -407,10 +426,16 @@ class RefineryWriter:
         zstd_level: int = DEFAULT_ZSTD_LEVEL,
         directory: Path | None = None,
         buffer_chars: int = DEFAULT_BUFFER_CHARS,
+        seal: Mapping[str, object] | None = None,
     ) -> None:
-        """``directory`` overrides ``<root>/<source_id>/<generation_id>`` (partition generations)."""
+        """``directory`` overrides ``<root>/<source_id>/<generation_id>`` (partition generations).
+        ``seal``: what the caller records in the seal beside the writer's own fields (the adapter's
+        ``rules`` stamp, :func:`refine_rules`); a key the writer owns is refused."""
         if row_group_rows < 1 or docs_per_file < 1:
             raise ValueError("row_group_rows and docs_per_file must be positive")
+        self._seal = dict(seal or {})
+        if _SEAL_OWN & self._seal.keys():
+            raise ValueError(f"seal fields the writer owns: {sorted(_SEAL_OWN & self._seal.keys())}")
         self.dir = directory if directory is not None else generation_dir(root, source_id, generation_id)
         if is_sealed(self.dir):
             raise RefineryError(f"generation already sealed: {self.dir}")
@@ -554,6 +579,7 @@ class RefineryWriter:
         _write_success(
             self.dir,
             {
+                **self._seal,
                 "format": FORMAT_VERSION,
                 "docs": self._docs - shadowed,
                 "parts": self._parts,

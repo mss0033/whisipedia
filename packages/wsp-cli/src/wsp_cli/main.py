@@ -557,6 +557,19 @@ def build_parser(argv: Sequence[str] | None = None) -> argparse.ArgumentParser:
         ix_sub,
     )
     s.add_argument("--source", default=None, help="only this source id")
+    s = add(
+        "stale",
+        _ops("cmd_index_stale"),
+        "List the sources refined under an older rule than today's, smallest first (read-only).",
+        ix_sub,
+    )
+    s.add_argument("--source", default=None, help="only this source id")
+    s.add_argument(
+        "--count",
+        action="store_true",
+        help="also count the documents today's rule leaves out (reads each stale copy's id column)",
+    )
+    s.add_argument("--json", action="store_true", help="machine-readable output")
 
     s = add(
         "scrub", _ops("cmd_scrub"), "Re-hash sealed files that are due and run the repair ladder on findings."

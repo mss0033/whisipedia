@@ -16,7 +16,6 @@ every-word count, run only when there is a correction to offer.
 from __future__ import annotations
 
 import logging
-import re
 import threading
 import time
 from collections import Counter
@@ -28,9 +27,7 @@ from typing import Any, cast
 from wsp_api import convert, instant, search, sites
 from wsp_api.errors import ApiError
 from wsp_api.schemas import DocKind, Hit, KindFacet, MapAnswer, SearchResults, SearchScope
-from wsp_api.snapshot import ZIM_ADAPTER
 from wsp_api.views import Library
-from wsp_core.listing import skip_paths, skip_regex
 from wsp_core.model import SearchHit, SourceSpec, searchable
 
 log = logging.getLogger("wsp.api.search")
@@ -149,28 +146,13 @@ class Searcher:
     def __init__(self, lib: Library) -> None:
         self.lib = lib
         self._flight: SingleFlight[tuple[str, tuple[str, ...] | None, str], Retrieval] = SingleFlight()
-        self._listing: dict[str, re.Pattern[str] | None] = {}  # source id -> listing-path regex
         self._copies: dict[str, tuple[tuple[str, str], ...]] = {}  # source id -> (twin source, prefix)
 
     def is_listing(self, h: SearchHit) -> bool:
-        """A ZIM listing page (a tag's question list, ``users_page=3``) an older refine indexed: an index of
-        other pages, never a result (:mod:`wsp_core.listing`)."""
-        source_id, _, native = h.doc_id.removeprefix("wsp:").partition("/")
-        if source_id not in self._listing:
-            self._listing[source_id] = self._listing_regex(source_id)
-        rx = self._listing[source_id]
-        if rx is None:
-            return False
-        inner = native.partition("/")[2]  # a bundle's native id is "<book>/<entry path>"
-        return bool(rx.fullmatch(native) or (inner and rx.fullmatch(inner)))
-
-    def _listing_regex(self, source_id: str) -> re.Pattern[str] | None:
-        spec = self.lib.s.source(source_id)
-        if spec is None or spec.adapter != ZIM_ADAPTER:
-            return None
-        access: object = spec.raw.get("access")
-        raw: Mapping[str, object] = cast(Mapping[str, object], access) if isinstance(access, Mapping) else {}
-        return re.compile(skip_regex(skip_paths(raw)))
+        """A page of a ZIM source that is not a document (a tag's question list, ``users_page=3``, a
+        user's profile, a third-party frame) which an older refine indexed: never a result. The
+        library's one rule (:class:`wsp_core.listing.JunkRules`), as Random and the refine apply it."""
+        return self.lib.junk.is_junk(h.doc_id)
 
     def _twin_rules(self, source_id: str) -> tuple[tuple[str, str], ...]:
         """``(source, prefix)`` of the sources holding the same pages as ``source_id`` under the same

@@ -241,8 +241,9 @@ class ZimProcessPool:
     def read(self, file: str, path: str, want: Want) -> EntryData | None:
         return cast(EntryData | None, self.call("read", (file, path, want.value), file))
 
-    def random(self, file: str) -> tuple[str, str] | None:
-        found = cast(list[str] | None, self.call("random", (file, str(time.monotonic_ns())), file))
+    def random(self, file: str, skip: str | None = None) -> tuple[str, str] | None:
+        args = (file, str(time.monotonic_ns()))  # the source's own pattern rides along when it has one
+        found = cast(list[str] | None, self.call("random", args if skip is None else (*args, skip), file))
         return None if found is None else (found[0], found[1])
 
     def warm(self, file: str) -> int | None:

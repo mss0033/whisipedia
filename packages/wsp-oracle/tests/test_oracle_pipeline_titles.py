@@ -8,9 +8,10 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
-from oracle_helpers import OverlapReranker
+from oracle_helpers import OverlapReranker, zim_source
 
 from wsp_core.ids import DocId, make_doc_id
+from wsp_core.listing import JunkRules
 from wsp_core.model import DocRecord, SearchHit
 from wsp_index import TantivyConfig, TantivyIndex
 from wsp_oracle.pipeline import OracleIndex, OracleSearcher
@@ -431,6 +432,8 @@ def _named(idx: TantivyIndex) -> OracleSearcher:
         router=Router.from_sources(["wiki", "medline", "music", "wiktionary-en", "ifixit"]),
         reranker=OverlapReranker(),
         resolve=idx.lookup,
+        # the library's rule of pages that are not documents, as the API's composition root gives it
+        is_junk=JunkRules.of([zim_source("ifixit", prefix_books=True)]).is_junk,
     )
     searcher.source_weights = {"wiki": 1.15}
     return searcher
@@ -451,6 +454,35 @@ def test_a_user_profile_never_takes_the_exact_title_pin(names: TantivyIndex) -> 
     # "Einstein" led with an iFixit profile titled "einstein" (reranker score 0.04).
     res = _named(names).run("Einstein")
     assert res.hits[0].doc_id == make_doc_id("wiki", "en/Albert_Einstein")
+
+
+def test_the_title_pin_asks_the_librarys_one_rule() -> None:
+    """Review of plan B, P1 item 2: the Oracle tried the default list on an id with its first segment
+    removed, whatever the source. A Stack Exchange profile was pinnable (no rule named it), and a
+    page of a single crawled site was not, by a rule meant for a bundle's books."""
+    from typing import Any, cast
+
+    rules = JunkRules.of(
+        [
+            zim_source("stackexchange", selector={"category": "stack_exchange"}),
+            zim_source("kiwix-example-org", selector={"name": "example.org_en_all"}),
+        ]
+    )
+    s = cast(Any, OracleSearcher.__new__(OracleSearcher))
+    s.source_weights = {}
+    s.is_junk = rules.is_junk
+
+    def pinnable(doc_id: str) -> bool:
+        hit = SearchHit(DocId(doc_id), 1.0, "x", source_id=doc_id[4:].partition("/")[0])
+        return bool(OracleSearcher._pinnable(s, "x", hit))  # pyright: ignore[reportPrivateUsage]
+
+    assert not pinnable("wsp:stackexchange/stackoverflow.com_en_all/users/12936469/hog-rider")
+    assert pinnable("wsp:stackexchange/stackoverflow.com_en_all/questions/11227809/why")
+    assert pinnable("wsp:kiwix-example-org/example.org/questions/tagged/python")  # its host is no book
+    assert not pinnable("wsp:kiwix-example-org/disqus.com/embed/comments/?base=default")
+    assert pinnable("wsp:gutenberg/users/5/x")  # not a ZIM source
+    s.is_junk = None  # an Oracle built without the registry (the evaluation tool) knows none
+    assert pinnable("wsp:stackexchange/stackoverflow.com_en_all/users/12936469/hog-rider")
 
 
 def test_a_title_hit_shows_its_lead_past_the_hatnote(names: TantivyIndex) -> None:

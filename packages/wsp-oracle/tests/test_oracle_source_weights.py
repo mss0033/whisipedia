@@ -34,6 +34,7 @@ def test_exemptions_follow_the_question() -> None:
 def test_a_catalog_card_is_not_pinned_by_its_title_alone() -> None:
     s = cast(Any, OracleSearcher.__new__(OracleSearcher))
     s.source_weights = {"open-library": 0.3}
+    s.is_junk = None
     card = SearchHit(
         doc_id=cast(Any, "wsp:open-library/works/OL1W"),
         score=1.0,
