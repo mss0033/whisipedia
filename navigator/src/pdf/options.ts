@@ -53,6 +53,16 @@ export const WHOLE_FILE_ASK = 32 * 1024 * 1024;
 /** Above this the view never reads a whole file: the tab would hold it twice (bytes and parse). */
 export const WHOLE_FILE_MAX = 256 * 1024 * 1024;
 
+/**
+ * A file read by ranges is never fetched whole, but pdf.js sets memory aside for its full length
+ * and, when its cross-reference table is damaged, reads all of it to rebuild one. Above this size
+ * the reader is asked first.
+ */
+export const RANGE_FILE_ASK = 256 * 1024 * 1024;
+
+/** Above this the view does not open a file at all. */
+export const RANGE_FILE_MAX = 1024 * 1024 * 1024;
+
 export interface PdfDataUrls {
   cMapUrl: string;
   standardFontDataUrl: string;

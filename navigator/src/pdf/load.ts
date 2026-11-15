@@ -122,7 +122,8 @@ function httpError(status: number): PdfError {
 /**
  * Ask for the first byte to learn whether the server sends ranges. `/v1/files` does (206 with the
  * total in Content-Range); `/v1/assets` ignores Range and answers 200 with the whole file, which is
- * then read from this same answer (asked twice, the library would read a ZIM entry twice).
+ * then read from this same answer (asked twice, the library would read a ZIM entry twice; only a
+ * file large enough that the reader is asked first is requested again after the answer).
  */
 export async function probe(
   url: string,
@@ -192,10 +193,12 @@ export async function readWhole(
 ): Promise<Uint8Array> {
   const reader = response.body?.getReader();
   if (!reader) throw new PdfError('network', 'the library sent an empty answer');
-  const whole = expected !== null && expected <= limit ? new Uint8Array(expected) : null;
+  let whole: Uint8Array | null = null;
   const chunks: Uint8Array[] = [];
   let loaded = 0;
   try {
+    // Inside the try: memory that cannot be had ends the request too, not just the read.
+    if (expected !== null && expected <= limit) whole = new Uint8Array(expected);
     for (;;) {
       const { done, value } = await reader.read();
       if (done) break;
@@ -213,6 +216,8 @@ export async function readWhole(
     void reader.cancel().catch(() => undefined);
     if (err instanceof PdfError) throw err;
     if (life.aborted) throw new PdfError('stopped', 'stopped');
+    if (err instanceof RangeError)
+      throw new PdfError('large', 'there is not enough memory to hold the file', expected);
     throw new PdfError('network', `the file stopped arriving: ${String(err)}`);
   }
   if (whole) {

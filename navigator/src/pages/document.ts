@@ -30,6 +30,7 @@ import type { Route } from '../core/router.ts';
 import { hasTex, typesetSoon } from '../core/tex.ts';
 import { renderPlainText } from '../core/text.ts';
 import { translationBar } from '../core/translate.ts';
+import { mountPdfView } from '../pdf/mount.ts';
 import {
   asOf,
   badge,
@@ -733,14 +734,21 @@ function fileKind(media: string, name: string): string {
 /**
  * The stored original a collection document was refined from (a PDF, a
  * scanned map, an archive): shown above the extracted text, so a map is a
- * picture and a handbook keeps its figures. PDFs open in the browser's own
- * viewer; map scans show a server-made JPEG preview.
+ * picture and a handbook keeps its figures. PDFs open in the Navigator's own
+ * view (src/pdf); map scans show a server-made JPEG preview.
  */
 /** What a media original needs from the app: the viewer's skin and playback memory. */
 export interface MediaContext {
   app: Pick<AppServices, 'storage' | 'theme'>;
   docId: string;
   address: string;
+}
+
+/** What the PDF view needs from the page: its life, and where the file's links resolve from. */
+export interface PdfContext {
+  life: AbortSignal;
+  sourceId: string;
+  docId?: string | undefined;
 }
 
 /**
@@ -766,6 +774,7 @@ export function originalPanel(
   urlOf: (path: string) => string = (path) => path,
   media?: MediaContext,
   archive?: ArchiveContext,
+  pdfs?: PdfContext,
 ): HTMLElement | null {
   const o = doc.original;
   if (!o) return null;
@@ -797,11 +806,12 @@ export function originalPanel(
       h('img', { src: urlOf(o.preview_url), alt: `Preview of ${doc.title}`, loading: 'lazy' }),
     );
   } else if (o.media_type === 'application/pdf') {
-    // Loaded when asked for, not with the page: Chrome's PDF viewer takes the keyboard when it opens
-    // some PDFs (NGA's Sailing Directions, 2026-10-22), and the page cannot take it back, so every
-    // shortcut (Back, larger text, the location bar) went dead until a click. A frame shown on the
-    // reader's word may have the keyboard. It also spares reading the whole file (13 MB for one
-    // chapter's page) from the library on every visit.
+    // Loaded when asked for, not with the page: the whole-file cost (13 MB for one chapter's page)
+    // is the reader's choice, and so is the 600 KB of PDF reader. The Navigator's own view
+    // (src/pdf) opens in place; the browser's viewer in a frame is what it offers when it cannot
+    // show the file, and what a caller without a page life (a test, an old embed) still gets.
+    // Chrome's viewer takes the keyboard when it opens some PDFs (NGA's Sailing Directions,
+    // 2026-10-22) and the page cannot take it back: one more reason it is not the first choice.
     const frame = () =>
       h('iframe', { class: 'original-frame', src: at, title: `${doc.title} (${kind})` });
     const show = h(
@@ -809,8 +819,26 @@ export function originalPanel(
       { type: 'button', class: 'btn original-show' },
       `Show the original ${kind} here`,
     );
-    view = h('div', { class: 'original-frame-slot' }, show);
-    show.addEventListener('click', () => view?.replaceChildren(frame()));
+    const slot = h('div', { class: 'original-frame-slot' }, show);
+    view = slot;
+    show.addEventListener('click', () => {
+      if (!pdfs) {
+        slot.replaceChildren(frame());
+        return;
+      }
+      const page = /#page=(\d+)$/.exec(at);
+      mountPdfView(slot, {
+        url,
+        openUrl: at,
+        title: doc.title,
+        name: o.name,
+        startPage: page ? Number(page[1]) : undefined,
+        memoryKey: pdfs.docId ?? url,
+        life: pdfs.life,
+        links: { sourceId: pdfs.sourceId, docId: pdfs.docId },
+        fallback: frame,
+      });
+    });
   } else if (o.archive_url && archive) {
     // A zip is browsed in place: its folders, files and metadata (2026-11-05, gNATSGO's 117 GB zip).
     view = archiveBrowser(archive);
@@ -847,32 +875,47 @@ const PDF_BLOCK = 'p, h1, h2, h3, h4, h5, h6, blockquote, figcaption, pre';
 const PDF_CELL = 'li, dd, dt, td, th';
 
 /**
- * PDFs an archived page links to (`a[data-pdf]`, core/links.ts) open in the same frame as a stored
+ * PDFs an archived page links to (`a[data-pdf]`, core/links.ts) open in the same view as a stored
  * original's PDF, below the link, on a plain click; a second click closes it. A modified or middle
  * click still opens a new tab, and the frame's bar keeps the download. Loaded on the reader's word,
  * as the original's frame is: Chrome's PDF viewer takes the keyboard (2026-10-22). Each "view"
  * saved a file to Downloads before (Tom Lehrer's lyrics and scores, FAS's handbooks; 2026-11-05
  * deep dive). Returns how many links it wired.
  */
-export function pdfLinks(content: HTMLElement, urlOf: (path: string) => string = (p) => p): number {
+export function pdfLinks(
+  content: HTMLElement,
+  urlOf: (path: string) => string = (p) => p,
+  pdfs?: PdfContext,
+): number {
   const links = [...content.querySelectorAll<HTMLAnchorElement>('a[data-pdf]')];
-  const open = new WeakMap<HTMLAnchorElement, HTMLElement>();
+  const open = new Map<HTMLAnchorElement, { slot: HTMLElement; close: () => void }>();
+  const shut = (a: HTMLAnchorElement) => {
+    const shown = open.get(a);
+    if (!shown) return;
+    shown.close(); // the document and its worker go with the panel
+    shown.slot.remove();
+    open.delete(a);
+    a.setAttribute('aria-expanded', 'false');
+  };
   for (const a of links) {
     a.setAttribute('aria-expanded', 'false');
     a.addEventListener('click', (ev) => {
       if (ev.button !== 0 || ev.ctrlKey || ev.metaKey || ev.shiftKey || ev.altKey) return;
       ev.preventDefault();
-      const shown = open.get(a);
-      if (shown) {
-        shown.remove();
-        open.delete(a);
-        a.setAttribute('aria-expanded', 'false');
+      if (open.has(a)) {
+        shut(a);
         return;
       }
+      // One at a time with the Navigator's view: each open PDF is a parser of its own and, for a
+      // large file, the file in memory. (Frames, without a page life, stay as they were.)
+      if (pdfs) for (const other of [...open.keys()]) shut(other);
       const path = a.getAttribute('href') ?? '';
       const name = a.dataset.pdf ?? 'file.pdf';
       const url = urlOf(path);
       const label = a.textContent?.trim() || name;
+      const frame = () =>
+        h('iframe', { class: 'original-frame', src: url, title: `${label} (PDF document)` });
+      const holder = h('div', { class: 'original-frame-slot' }, pdfs ? null : frame());
       const slot = h(
         'div',
         { class: 'original pdf-inline' },
@@ -886,14 +929,26 @@ export function pdfLinks(content: HTMLElement, urlOf: (path: string) => string =
           ' · ',
           h('a', { href: url, download: name }, 'Download'),
         ),
-        h('iframe', { class: 'original-frame', src: url, title: `${label} (PDF document)` }),
+        holder,
       );
+      // The Navigator's own view, as for a stored original; without a page life, the frame.
+      const mounted = pdfs
+        ? mountPdfView(holder, {
+            url,
+            title: label,
+            name,
+            memoryKey: url,
+            life: pdfs.life,
+            links: { sourceId: pdfs.sourceId, docId: pdfs.docId },
+            fallback: frame,
+          })
+        : null;
       const block = a.closest<HTMLElement>(PDF_BLOCK);
       const cell = a.closest<HTMLElement>(PDF_CELL);
       if (block && block !== content && content.contains(block)) block.after(slot);
       else if (cell && cell !== content && content.contains(cell)) cell.append(slot);
       else a.after(slot);
-      open.set(a, slot);
+      open.set(a, { slot, close: () => mounted?.close() });
       a.setAttribute('aria-expanded', 'true');
     });
   }
@@ -1461,6 +1516,7 @@ export async function render(ctx: PageContext): Promise<PageResult> {
           (path) => ctx.app.api.url(path),
           { app: ctx.app, docId: doc.doc_id, address: here },
           { api: ctx.app.api, docId: doc.doc_id, signal: ctx.life },
+          { life: ctx.life, sourceId: doc.source_id, docId: doc.doc_id },
         ),
     content,
     partsNav(doc, 'bottom'),
@@ -1481,7 +1537,11 @@ export async function render(ctx: PageContext): Promise<PageResult> {
   if (doc.format === 'html' && doc.html && hasTex(doc.html)) typesetSoon(content);
   replaceBrokenImages(content);
   watchTableScroll(content, ctx.life);
-  pdfLinks(content, (path) => ctx.app.api.url(path));
+  pdfLinks(content, (path) => ctx.app.api.url(path), {
+    life: ctx.life,
+    sourceId: doc.source_id,
+    docId: doc.doc_id,
+  });
   titleOf = () => titleHeading(body);
   const title = titleHeading(body);
   if (title) {

@@ -272,6 +272,25 @@ describe('colours come from the palette', () => {
     }
   });
 
+  it('the PDF view names no colour of its own and loads no file', () => {
+    const text = readCss('pdf.css').replace(/\/\*[\s\S]*?\*\//g, '');
+    expect(text.match(/#[0-9a-f]{3,8}\b|rgba?\(|hsla?\(|light-dark\(/gi) ?? []).toEqual([]);
+    expect(text.match(/url\(|@import/gi) ?? []).toEqual([]);
+    // Every colour property takes a token (or passes one through color-mix), `transparent` or
+    // `inherit`: no named colours either.
+    for (const m of text.matchAll(
+      /(?:^|[;{\s])(color|background(?:-color)?|outline|border(?:-[a-z]+)?|box-shadow)\s*:\s*([^;}]+)/g,
+    )) {
+      const value = m[2]!.trim();
+      if (/^(0|none|inherit|transparent)$/.test(value)) continue;
+      expect(value, `${m[1]}: ${value}`).toMatch(/var\(--[\w-]+\)/);
+    }
+    // The sheet is paper (light in every palette); the stage and toolbar are the chrome's.
+    expect(text).toMatch(/\.pdfViewer \.page \{[^}]*background-color: var\(--frame-bg\)/);
+    expect(text).toMatch(/\.pdfv-toolbar \{[^}]*background: var\(--chrome-bg\)/);
+    expect(text).toMatch(/\.pdfv-toolbar \{[^}]*color: var\(--chrome-fg\)/);
+  });
+
   it('the superseded-edition warning and the frame of an original file use tokens', () => {
     const p: Palette = { theme: 'navigator96', dark: false, high: false };
     const get = (cls: string, prop: string) => declared(rules, p, stage(p, [{ cls }]), prop) ?? '';
@@ -284,6 +303,19 @@ describe('colours come from the palette', () => {
       const bg = colours(token(rules, q, stage(q), '--frame-bg'))[0]!;
       expect(contrast(bg, [0, 0, 0]), paletteName(q)).toBeGreaterThan(12);
     }
+    // What is drawn on that frame (a PDF sheet's focus ring, links and selection) shows on it in
+    // every palette: a dark palette's own link and focus colours are light and would not.
+    const pdf = readCss('pdf.css');
+    for (const q of allPalettes()) {
+      const at = (name: string) => colours(token(rules, q, stage(q), name))[0]!;
+      const paper = at('--frame-bg');
+      for (const name of ['--frame-fg', '--frame-link', '--frame-broken', '--frame-accent'])
+        expect(contrast(paper, at(name)), `${paletteName(q)} ${name}`).toBeGreaterThan(4.5);
+    }
+    // And the sheet's layers use those, never the page's own link, focus or accent colours.
+    const layers = pdf.slice(pdf.indexOf('.pdfViewer .textLayer {'));
+    expect(layers.match(/var\(--(link|broken|accent|focus|page-fg)\)/g) ?? []).toEqual([]);
+    expect(layers).toContain('var(--frame-fg)');
   });
 });
 

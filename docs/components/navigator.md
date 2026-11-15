@@ -94,6 +94,29 @@ generated `Routes` table, so neither can drift from the spec. Summary:
 Document images load only from same-origin `/v1/assets/...` paths: the API
 rewrites ZIM image references there, and the sanitizer drops anything else.
 
+## PDF view
+
+A PDF (a document's stored original, or one an archived page links to) opens in the Navigator's own
+view, `src/pdf/`, when the reader asks for it: pdf.js 6.5.438 (`pdfjs-dist`, pinned exactly; the
+`legacy/` builds, which run on browsers older than Chrome 145) under the app's toolbar and tokens.
+
+- **On demand.** `src/pdf/mount.ts` is the only part in the first-page bundle; the view, pdf.js and
+  the parser's worker are the `pdfview-*` and `pdf.worker.min-*` chunks (own budget, 620 KB gz).
+  `scripts/bundle-rules.mjs` fails the build if a first-page script imports them.
+- **Policy.** No directive is loosened. The parser is a same-origin module worker started
+  explicitly; a worker that does not start is an error state (pdf.js's fallback of parsing on the
+  page is never reachable). No WebAssembly: JPEG 2000 and JBIG2/CCITT images decode through the
+  JavaScript decoders in `dist/pdfjs-<version>/wasm/`. No scripting, no XFA, no form editing;
+  bounded image sizes (`src/pdf/options.ts`, pinned by `tests/pdf-options.test.ts`).
+- **Static data.** `vite.config.ts` copies character maps, standard-font stand-ins, the two
+  decoders and an ICC profile, with their licences, to `dist/pdfjs-<version>/`.
+- **Bytes.** `/v1/files` sends ranges: the view fetches each range itself and checks it
+  (`rangeFeed`), four at a time. `/v1/assets` sends whole files only: up to 32 MiB is read without
+  asking, up to 256 MiB on the reader's word, never more.
+- **Links** out of a PDF go through the app's link resolution, never a bare web address.
+- **Printing** uses the original file in the browser's own viewer ("Open original / print").
+- The browser's viewer in a frame remains what the view offers when it cannot show a file.
+
 ## Performance
 
 - The JS bundle is about 27 KB gzipped against a 150 KB budget. CSS is about 7 KB.
@@ -105,8 +128,7 @@ rewrites ZIM image references there, and the sanitizer drops anything else.
 
 - There are no bundled bitmap or pixel fonts yet; the themes use system stacks.
   If fonts are added, they must be open-licensed and ship with their license files.
-- Maps show only a coordinate locator box. The MapLibre viewer with local tiles
-  is still to come, as are the PDF and EPUB readers.
+- The EPUB reader is still to come.
 - The directory comes from registry domains and per-source categories (ZIM book or
   language, else A-Z; `wsp_index.catalog.CategoryProvider`); the Wikidata / Library of
   Congress / LCC trees are still to come. "On this day" comes from indexed Wikipedia

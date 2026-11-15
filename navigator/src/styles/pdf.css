@@ -1,0 +1,301 @@
+/*
+ * The PDF view (src/pdf/pdfview.ts). Written by hand for the page, text and link layers pdf.js makes:
+ * its own pdf_viewer.css is 169 KB, pulls images and data: SVGs, and styles editors the view does
+ * not have. Colours are the palette's tokens only; the pages themselves are drawn as printed.
+ */
+.pdfv {
+  margin: 4px 0 2px;
+  font-family: var(--ui-font);
+}
+/* Focus parked on the view itself while its contents change needs no ring of its own. */
+.pdfv:focus {
+  outline: none;
+}
+.pdfv-status:empty {
+  display: none;
+}
+.pdfv-status .notice {
+  margin: 4px 0;
+}
+.pdfv-status .btn,
+.pdfv-status .pdfv-password {
+  margin: 2px 0;
+}
+.pdfv-password {
+  font: inherit;
+  color: var(--field-fg);
+  background: var(--field-bg);
+  border: 0;
+  box-shadow: var(--bevel-in);
+  padding: 2px 4px;
+}
+
+/* ------------------------------ toolbar ------------------------------ */
+.pdfv-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 12px;
+  padding: 4px 6px;
+  color: var(--chrome-fg);
+  background: var(--chrome-bg);
+  box-shadow: var(--bevel-out);
+  font-size: 0.8125rem;
+}
+.pdfv-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.pdfv-files {
+  margin-inline-start: auto;
+}
+.pdfv-btn {
+  white-space: nowrap;
+}
+.pdfv-toolbar a.pdfv-btn {
+  color: var(--chrome-fg);
+  text-decoration: none;
+}
+.pdfv-btn[aria-disabled="true"] {
+  color: var(--chrome-disabled);
+  cursor: default;
+}
+.pdfv-btn[aria-pressed="true"] {
+  box-shadow: var(--bevel-in);
+}
+.pdfv-page {
+  width: 4.5em;
+  font: inherit;
+  text-align: center;
+  color: var(--field-fg);
+  background: var(--field-bg);
+  border: 0;
+  box-shadow: var(--bevel-in);
+  padding: 2px 4px;
+}
+.pdfv-page[aria-invalid="true"] {
+  outline: 2px solid var(--bad);
+  outline-offset: 1px;
+}
+.pdfv-zoom {
+  min-width: 3.2em;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+}
+/* The ring on the chrome's grey, where the page's focus colour may not show. */
+.pdfv-toolbar :focus-visible {
+  outline: 2px dotted var(--chrome-fg);
+  outline-offset: 1px;
+}
+
+/* ------------------------------- pages ------------------------------- */
+.pdfv-stage {
+  position: relative;
+  height: 80vh;
+  min-height: 420px;
+  border: 2px inset var(--rule);
+  /* The page's own background, so the page's focus colour shows on it in every palette. */
+  background: var(--page-bg);
+}
+.pdfv[data-state="loading"] .pdfv-stage:empty,
+.pdfv[data-state="error"] .pdfv-stage,
+.pdfv[data-state="ask"] .pdfv-stage:empty {
+  display: none;
+}
+.pdfv-scroll {
+  position: absolute;
+  inset: 0;
+  overflow: auto;
+  /* Always a vertical scrollbar: a fit that makes one appear would change the width it fitted. */
+  overflow-y: scroll;
+  padding: 8px 0 0;
+}
+.pdfv-scroll:focus-visible {
+  outline: 2px dotted var(--focus);
+  outline-offset: -4px;
+}
+.pdfViewer {
+  --scale-factor: 1;
+}
+.pdfViewer .page {
+  --user-unit: 1;
+  --total-scale-factor: calc(var(--scale-factor) * var(--user-unit));
+  --scale-round-x: 1px;
+  --scale-round-y: 1px;
+  direction: ltr;
+  position: relative;
+  overflow: visible;
+  width: 816px;
+  height: 1056px;
+  /* pdf.js calls each sheet `.page`, as the Navigator calls its page content (pages.css): none of
+     that rule's width cap and padding belongs on a sheet, where the layers must sit edge to edge. */
+  max-width: none;
+  padding: 0;
+  box-sizing: content-box;
+  margin: 0 auto 10px;
+  border: 0;
+  outline: 1px solid var(--rule);
+  /* A page is paper: light in every palette, as the frame behind an original is. */
+  background-color: var(--frame-bg);
+  background-clip: content-box;
+}
+.pdfViewer .dummyPage {
+  position: relative;
+  width: 0;
+  height: var(--viewer-container-height);
+}
+.pdfViewer .canvasWrapper {
+  overflow: hidden;
+  width: 100%;
+  height: 100%;
+}
+.pdfViewer .canvasWrapper canvas {
+  position: absolute;
+  top: 0;
+  left: 0;
+  margin: 0;
+  display: block;
+  width: 100%;
+  height: 100%;
+  contain: content;
+}
+.pdfViewer .canvasWrapper canvas.detailView {
+  image-rendering: pixelated;
+}
+.pdfViewer .canvasWrapper .selection {
+  display: none;
+}
+.pdfViewer .canvasWrapper svg {
+  position: absolute;
+  transform: none;
+}
+
+/* The text layer: invisible text over the drawing, for selection, copying and screen readers. */
+.pdfViewer .textLayer {
+  position: absolute;
+  inset: 0;
+  overflow: clip;
+  opacity: 1;
+  line-height: 1;
+  text-align: initial;
+  letter-spacing: normal;
+  word-spacing: normal;
+  text-size-adjust: none;
+  forced-color-adjust: none;
+  transform-origin: 0 0;
+  z-index: 0;
+  --min-font-size: 1;
+  --text-scale-factor: calc(var(--total-scale-factor) * var(--min-font-size));
+  --min-font-size-inv: calc(1 / var(--min-font-size));
+}
+.pdfViewer .textLayer :is(span, br) {
+  color: transparent;
+  position: absolute;
+  white-space: pre;
+  cursor: text;
+  transform-origin: 0% 0%;
+  user-select: text;
+}
+.pdfViewer .textLayer > :not(.markedContent),
+.pdfViewer .textLayer .markedContent span:not(.markedContent) {
+  z-index: 1;
+  --font-height: 0;
+  font-size: calc(var(--text-scale-factor) * var(--font-height));
+  --scale-x: 1;
+  --rotate: 0deg;
+  transform: rotate(var(--rotate)) scaleX(var(--scale-x)) scale(var(--min-font-size-inv));
+}
+.pdfViewer .textLayer .markedContent {
+  display: contents;
+}
+.pdfViewer .textLayer span[role="img"] {
+  user-select: none;
+  cursor: default;
+}
+.pdfViewer .textLayer ::selection {
+  color: transparent;
+  background: color-mix(in srgb, var(--frame-accent) 40%, transparent);
+}
+.pdfViewer .textLayer br::selection {
+  background: transparent;
+}
+.pdfViewer .textLayer .endOfContent {
+  display: block;
+  position: absolute;
+  inset: 100% 0 0;
+  z-index: 0;
+  cursor: default;
+  user-select: none;
+}
+.pdfViewer .textLayer.selecting .endOfContent {
+  top: 0;
+}
+.pdfViewer .textLayerImages {
+  display: none;
+}
+
+/* A page turned by the reader, or stored turned in the file: pdf.js lays both layers out unturned
+   and marks them; these turn them onto the drawing (its own stylesheet does the same). */
+.pdfViewer :is(.textLayer, .annotationLayer)[data-main-rotation="90"] {
+  transform: rotate(90deg) translateY(-100%);
+}
+.pdfViewer :is(.textLayer, .annotationLayer)[data-main-rotation="180"] {
+  transform: rotate(180deg) translate(-100%, -100%);
+}
+.pdfViewer :is(.textLayer, .annotationLayer)[data-main-rotation="270"] {
+  transform: rotate(270deg) translateX(-100%);
+}
+
+/* The link layer: only the file's links; notes, form fields and attachments are not offered. */
+.pdfViewer .annotationLayer {
+  position: absolute;
+  top: 0;
+  left: 0;
+  pointer-events: none;
+  transform-origin: 0 0;
+}
+.pdfViewer .annotationLayer section {
+  position: absolute;
+  text-align: initial;
+  pointer-events: auto;
+  box-sizing: border-box;
+  transform-origin: 0 0;
+  user-select: none;
+}
+.pdfViewer .annotationLayer section:not(.linkAnnotation) {
+  display: none;
+}
+.pdfViewer .textLayer.selecting ~ .annotationLayer section {
+  pointer-events: none;
+}
+.pdfViewer .annotationLayer .linkAnnotation > a {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 100%;
+  height: 100%;
+  font-size: 1em;
+}
+.pdfViewer .annotationLayer .linkAnnotation > a:hover {
+  background: color-mix(in srgb, var(--frame-link) 20%, transparent);
+}
+.pdfViewer .annotationLayer .linkAnnotation > a:focus-visible {
+  outline: 2px dotted var(--frame-fg);
+  outline-offset: 1px;
+}
+.pdfViewer .annotationLayer .linkAnnotation > a.broken-link {
+  outline: 1px dashed var(--frame-broken);
+}
+/* The page's "[?]" after a link the library does not hold would sit on the sheet's own words. */
+.pdfViewer .annotationLayer .linkAnnotation > a.broken-link::after {
+  content: none;
+}
+
+/* On paper the view is left out with its slot (base.css, .original-frame-slot): a PDF prints from
+   its original, in the browser's own window ("Open original / print"). */
+@media print {
+  .pdfv {
+    display: none;
+  }
+}

@@ -16,6 +16,7 @@ const fixture = (name: string): Buffer =>
 /** Stored originals by document id (mock/data.ts gives these documents an `original`). */
 export const PDF_ORIGINALS: Readonly<Record<string, string>> = {
   'wsp:openstax/pdf-harbours': 'outline.pdf',
+  'wsp:openstax/pdf-tides': 'outline.pdf', // a chapter that starts on the file's second page
   'wsp:openstax/pdf-scans': 'images.pdf',
   'wsp:openstax/pdf-damaged': 'broken.pdf',
   'wsp:openstax/pdf-locked': 'locked.pdf',

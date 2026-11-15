@@ -96,6 +96,13 @@
   /* Behind a framed original file. Light in every palette: a stored page with no background of
      its own is dark text. */
   --frame-bg: #fff;
+  /* On that light frame (a sheet of a PDF is one): the ink for a focus ring, a link, a link the
+     library does not hold, and a selection. Fixed like --frame-bg: a dark palette's own link and
+     focus colours are light, and would not show on paper. */
+  --frame-fg: #000;
+  --frame-link: #0000ee;
+  --frame-broken: #a00000;
+  --frame-accent: #000080;
   color-scheme: light;
 }
 

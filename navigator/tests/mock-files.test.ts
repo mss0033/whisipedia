@@ -62,7 +62,7 @@ describe('the mock serves PDFs as the API does', () => {
     expect(fileBinary('/v1/assets/openstax/1/..%2F..%2Fpackage.pdf', undefined)).toBeNull();
     expect(fileBinary('/v1/files/%E0%A4%A', undefined)).toBeNull();
     expect(fileBinary('/v1/sources', undefined)).toBeNull();
-    expect(Object.keys(PDF_ORIGINALS)).toHaveLength(4);
+    expect(Object.keys(PDF_ORIGINALS)).toHaveLength(5);
   });
 
   it('a PDF carries the API’s own per-file policy, from either route', () => {
