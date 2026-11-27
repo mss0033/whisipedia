@@ -493,6 +493,7 @@ def test_the_library_pages_are_written_after_the_ingest_lock_is_released(
     and three ingests waited up to 3.5 hours behind one. They are written once the lock is released,
     one writer at a time under their own lock."""
     from wsp_cli import locks
+    from wsp_vault import docs
 
     root, _ = vault
     assert run()[0] == bulk.EXIT_OK
@@ -510,7 +511,7 @@ def test_the_library_pages_are_written_after_the_ingest_lock_is_released(
     )
     lock_dir = ops._lock_dir(ops._context(args)[1])  # pyright: ignore[reportPrivateUsage]
     seen: list[str] = []
-    real = ops.write_library_docs
+    real = docs.write_library_docs
 
     def watched(*a: Any, **kw: Any) -> list[Path]:
         with locks.exclusive(lock_dir, locks.INGEST):  # free: another ingest could start now
