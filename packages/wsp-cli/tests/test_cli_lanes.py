@@ -751,13 +751,19 @@ class _Resume:
         self.state = tmp_path / "state"
         self.mark = tmp_path / "data" / "index-full-build.json"
         self.stamp = self.state / "index" / "rerun.stamp"
+        self.pending = self.state / "index" / "rerun.pending"
         self.calls = tmp_path / "calls"
+        self.timers = tmp_path / "timers"
+        self.armed: list[str] = []
         (tmp_path / "bin").mkdir()
         (self.state / "jobs").mkdir(parents=True)
         self.mark.parent.mkdir()
         if mark is not None:
             self.mark.write_text(mark)
         self.systemctl()
+        timer = tmp_path / "bin" / "systemd-run"  # never the real one: it would arm a timer on this machine
+        timer.write_text(f'#!/bin/sh\necho "$*" >> {self.timers}\n')
+        timer.chmod(0o755)
 
     def systemctl(self, *, timer_enabled: bool = True, index: str = "inactive") -> None:
         fake = self.tmp / "bin" / "systemctl"
@@ -773,9 +779,10 @@ class _Resume:
         then = time.time() - hours * 3600
         os.utime(path, (then, then))
 
-    def run(self) -> tuple[str, bool]:
+    def run(self, *args: str, **more: str) -> tuple[str, bool]:
         """The script's output, and whether it started the index build."""
         self.calls.write_text("")
+        self.timers.write_text("")
         env = {
             "PATH": f"{self.tmp / 'bin'}:/usr/bin:/bin",
             "HOME": str(self.tmp),
@@ -783,13 +790,29 @@ class _Resume:
             "WSP_INDEX_MARK": str(self.mark),
             "WSP_NAS_MOUNT": "/",
             "WSP_RESUME_SETTLE": "0",
+            **more,
         }
         script = ROOT / "tools" / "lanes" / "resume-after-reboot.sh"
-        done = subprocess.run([str(script)], env=env, capture_output=True, text=True, timeout=60)
+        done = subprocess.run([str(script), *args], env=env, capture_output=True, text=True, timeout=60)
         assert done.returncode == 0, done.stderr
         calls = self.calls.read_text().splitlines()
         assert not [c for c in calls if " start " in f" {c} " and c != START_INDEX], calls
-        return done.stdout + done.stderr, START_INDEX in calls
+        started = START_INDEX in calls
+        # Every try arms one look at itself, by this script in its rerun-only mode, under the try's name
+        # (a second timer of that name is refused: one chain of tries).
+        again = f"--on-active=30min /bin/sh {script} --index-rerun"
+        timers = self.timers.read_text().splitlines()
+        assert all(t.endswith(again) for t in timers), timers
+        self.armed = [t.split("--unit=whisipedia-index-rerun-")[1].split()[0] for t in timers]
+        if started:
+            assert self.armed == [self.pending.read_text().strip()], timers
+        return done.stdout + done.stderr, started
+
+    def lost_the_lock(self) -> tuple[str, bool]:
+        """The timer's run after a try the build answered with "heavy lock held" (exit 3: it wrote no
+        mark), half an hour later."""
+        self.age(self.pending, 0.5)
+        return self.run("--index-rerun")
 
 
 def test_resume_starts_an_interrupted_nightly_build(tmp_path: Path) -> None:
@@ -798,7 +821,8 @@ def test_resume_starts_an_interrupted_nightly_build(tmp_path: Path) -> None:
     out, started = r.run()
     assert started
     assert "the nightly index build was interrupted: starting it again" in out
-    assert r.stamp.exists()
+    assert r.pending.read_text() == "1\n", "the try is counted"
+    assert not r.stamp.exists(), "the rerun is spent when the build is seen to begin, not before"
     assert r.mark.read_text() == OPEN_MARK, "the mark is the build's to write"
 
 
@@ -807,6 +831,7 @@ def test_resume_starts_an_interrupted_build_at_most_once_in_20_hours(tmp_path: P
     mark as one cut by a shutdown, and every start writes a fresh one: without a bound each resume
     (wsp-yield starts one after every memory stop) would start it again."""
     r = _Resume(tmp_path)
+    r.age(r.mark, 5)
     assert r.run()[1]
     r.mark.write_text(OPEN_MARK)  # the rerun started, and died the same way
     out, started = r.run()
@@ -816,7 +841,141 @@ def test_resume_starts_an_interrupted_build_at_most_once_in_20_hours(tmp_path: P
     assert not r.run()[1]
     r.age(r.stamp, 21)
     assert r.run()[1]
-    assert time.time() - r.stamp.stat().st_mtime < 60, "the new rerun is stamped"
+    assert r.pending.exists(), "the new rerun is counted"
+    r.mark.write_text(OPEN_MARK)  # it began too, and died
+    assert not r.run()[1]
+    assert time.time() - r.stamp.stat().st_mtime < 60, "and is stamped"
+
+
+def test_a_rerun_that_lost_the_heavy_lock_is_tried_again_and_does_not_spend_the_rerun(tmp_path: Path) -> None:
+    """Check-in 2026-11-26: on 11-16 and 11-17 the rerun found the heavy lock held by an orchestrator
+    step started seconds earlier ("another 'heavy' is running", exit 3, a success to the unit), the
+    one rerun in 20 hours was spent on it, and no build finished for four days."""
+    r = _Resume(tmp_path)
+    r.age(r.mark, 5)
+    assert r.run()[1]
+    out, started = r.lost_the_lock()
+    assert started, out
+    assert "did not begin" in out
+    assert "try 2 of 8" in out
+    assert r.pending.read_text() == "2\n"
+    assert not r.stamp.exists(), "nothing is spent while the build has not begun"
+    # A resume minutes later (wsp-yield runs one after every memory stop) is not one more try.
+    out, started = r.run()
+    assert not started
+    assert "was tried less than 15 minutes ago" in out
+    assert r.pending.read_text() == "2\n"
+    assert r.armed == ["2"], "the try's timer, armed again in case a reboot took it (refused if it waits)"
+    out, started = r.lost_the_lock()
+    assert started
+    assert "try 3 of 8" in out
+    # The third try gets the lock: the build marks its start, and is cut again. That was the rerun.
+    r.mark.write_text(OPEN_MARK)
+    out, started = r.run("--index-rerun")
+    assert not started
+    assert "interrupted again within 20 hours of a rerun" in out
+    assert r.stamp.exists()
+    assert not r.pending.exists()
+    assert not r.run()[1]
+
+
+def test_a_rerun_that_never_gets_the_lock_is_given_up_after_its_tries(tmp_path: Path) -> None:
+    r = _Resume(tmp_path)
+    r.age(r.mark, 1)
+    assert r.run()[1]
+    tries = 1
+    out, started = r.lost_the_lock()
+    while started:
+        tries += 1
+        assert tries <= 8, "bounded"
+        out, started = r.lost_the_lock()
+    assert tries == 8
+    assert "<4>the interrupted nightly index build did not begin in 8 tries" in out
+    assert not r.pending.exists()
+    assert time.time() - r.stamp.stat().st_mtime < 60, "given up: the rerun is spent"
+    out, started = r.run()
+    assert not started
+    assert "it waits for its timer" in out
+
+
+def test_a_rerun_that_began_is_spent_from_its_try_and_one_that_finished_is_left_alone(tmp_path: Path) -> None:
+    r = _Resume(tmp_path)
+    assert r.run()[1]
+    r.mark.write_text(ENDED_MARK)  # the rerun got the lock and finished (or failed by itself)
+    r.age(r.pending, 0.5)
+    tried = r.pending.stat().st_mtime
+    out, started = r.run("--index-rerun")
+    assert not started
+    assert not r.pending.exists()
+    assert abs(r.stamp.stat().st_mtime - tried) < 2, "20 hours from the try"
+    # The timer's run while the rerun is still building: left alone, and settled the same way.
+    (tmp_path / "running").mkdir()
+    r = _Resume(tmp_path / "running")
+    assert r.run()[1]
+    r.mark.write_text(OPEN_MARK)
+    r.systemctl(index="activating")
+    out, started = r.run("--index-rerun")
+    assert not started
+    assert "is running: left alone" in out
+    assert r.stamp.exists()
+    assert not r.pending.exists()
+
+
+def test_the_rerun_only_mode_resumes_nothing_else_and_an_old_try_is_dropped(tmp_path: Path) -> None:
+    r = _Resume(tmp_path)
+    (r.state / "halted").write_text("")
+    (r.state / "jobs.conf").write_text("some-job\n")
+    (r.state / "jobs" / "yield-stopped").write_text("whisipedia-job-some-job.service\n")
+    r.mark.write_text(ENDED_MARK)
+    out, started = r.run("--index-rerun")
+    assert not started
+    assert out == "", "no NAS wait, no lanes, no jobs, no 'resumed' line"
+    assert (r.state / "halted").exists()
+    assert (r.state / "jobs" / "yield-stopped").exists()
+    # A try nobody looked at for 14 hours is nobody's: the next night's build, cut, does not settle it
+    # as "the rerun began" (that spent the rerun of the new interruption); the count starts over.
+    (r.state / "halted").unlink()
+    (r.state / "jobs" / "yield-stopped").unlink()
+    (r.state / "jobs.conf").unlink()
+    r.mark.write_text(OPEN_MARK)
+    r.pending.parent.mkdir()
+    r.pending.write_text("5\n")
+    r.age(r.pending, 15)
+    r.age(r.mark, 2)
+    assert r.run()[1]
+    assert r.pending.read_text() == "1\n"
+    assert not r.stamp.exists()
+    # A build that ended, or a mark too old, owes no rerun: the try is dropped, not kept for later.
+    r.age(r.pending, 1)
+    r.age(r.mark, 15)
+    assert not r.run("--index-rerun")[1]
+    assert not r.pending.exists()
+    assert not r.stamp.exists()
+
+
+def test_the_timers_look_tries_nothing_while_jobs_are_stopped_for_memory(tmp_path: Path) -> None:
+    """tools/wsp-yield lists only the units that ran: with the lanes stopped and the index not among
+    them, the timer's run would start a 6G build in the middle of the shortage."""
+    r = _Resume(tmp_path)
+    r.age(r.mark, 5)
+    assert r.run()[1]
+    (r.state / "jobs" / "yield-stopped").write_text("whisipedia-job-collections-cia.service\n")
+    out, started = r.lost_the_lock()
+    assert not started
+    assert "waits: jobs are stopped for memory" in out
+    assert r.pending.read_text() == "1\n", "not a try"
+    assert len(r.armed) == 1, "looked at again"
+    assert r.armed[0].startswith("1-")
+    (r.state / "jobs" / "yield-stopped").unlink()
+    assert r.lost_the_lock()[1]
+    # Sizes that are not numbers are the defaults, not an unbounded loop.
+    r.pending.write_text("8\n")
+    out, started = r.run("--index-rerun", WSP_RERUN_TRIES="lots", WSP_RERUN_RETRY_MIN="")
+    assert not started, out
+    r.age(r.pending, 0.5)
+    out, started = r.run("--index-rerun", WSP_RERUN_TRIES="lots", WSP_RERUN_RETRY_MIN="soon")
+    assert not started
+    assert "did not begin in 8 tries" in out
 
 
 def test_resume_leaves_a_build_stopped_for_memory_to_its_timer(tmp_path: Path) -> None:

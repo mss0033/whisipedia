@@ -20,6 +20,9 @@
 #
 # A nightly index build that was cut short (a shutdown, a kill) is started again here, at most once
 # in 20 hours: see "the nightly build" below. $WSP_INDEX_MARK names the build's mark (for tests).
+# A rerun that never began (the heavy lock was held: the build exits at once) is tried again every
+# $WSP_RERUN_RETRY_MIN minutes (default 30), $WSP_RERUN_TRIES times in all (default 8), by this script
+# run as `resume-after-reboot.sh --index-rerun` from a transient timer: that mode does only that.
 #
 # The NAS is polled for up to $WSP_NAS_WAIT seconds (default 900). If it never mounts, the script logs
 # a critical message to the journal and fails the unit (`systemctl --user --failed` shows it); start
@@ -34,6 +37,121 @@ NAS_WAIT=${WSP_NAS_WAIT:-900}
 NAS_POLL=${WSP_NAS_POLL:-15}
 SETTLE=${WSP_RESUME_SETTLE:-60}  # after the mount: let the API and the orchestrator start first
 cd "$REPO" || exit 1
+
+# The nightly build: cut short (a shutdown, a kill), it runs again now, not next night. 2026-11-10:
+# killed at 04:59 by a shutdown, nothing built until 04:43 the next day (the timer's Persistent=true
+# only replays a run that never started). The build keeps a mark (wsp_cli.ops.FULL_BUILD_MARK) with
+# "started", and "ended" on every way out it sees itself; killed, it leaves no "ended".
+#   - only a mark younger than 14 hours: later, the 04:30 timer is nearer, and a rerun would run
+#     through it;
+#   - only while the nightly timer is enabled (a lexical rebuild disables it) and no build runs;
+#   - at most once in 20 hours (index/rerun.stamp): a build that dies every time it runs, or that
+#     the owner stopped by hand, also leaves an open mark, and must not be started at every resume;
+#   - one that tools/wsp-yield stopped for memory waits for its timer, as before: the stamp is
+#     touched for it too, so it still waits after the list below is gone.
+# A build that failed by itself has "ended" and is left to the next night (tools/wsp-stall raises
+# index-missed when none finished cleanly for 36 hours).
+# A rerun that never began: the build takes the machine's heavy lock or exits at once (exit 3, a
+# success to its unit), and marks its start only once it has the lock. On 2026-11-16 and 11-17 the
+# rerun lost the lock to an orchestrator step started seconds earlier, the stamp was spent all the
+# same, and no build finished from 11-14 06:03 to 11-18 14:33. So a try is counted in index/rerun.pending
+# (the number of tries; its date, the last one) and the stamp is spent only when the try is settled:
+#   - the mark is newer than the try: the build began (and, the mark still open, was cut again);
+#   - the mark is not: it never began. It is tried again, $WSP_RERUN_TRIES times in all, this script
+#     run again $WSP_RERUN_RETRY_MIN minutes later by a transient timer (or by a resume, not sooner
+#     than half that after a try), while the conditions above hold; then it is given up to its timer,
+#     with a warning. The timer's run tries nothing while jobs are stopped for memory or the NAS is
+#     not mounted: it looks again later.
+MARK=${WSP_INDEX_MARK:-${XDG_DATA_HOME:-$HOME/.local/share}/whisipedia/state/index-full-build.json}
+STAMP="$S/index/rerun.stamp"
+PENDING="$S/index/rerun.pending"
+RERUN_TRIES=${WSP_RERUN_TRIES:-8}
+RERUN_RETRY_MIN=${WSP_RERUN_RETRY_MIN:-30}
+case $RERUN_TRIES in '' | *[!0-9]*) RERUN_TRIES=8 ;; esac
+case $RERUN_RETRY_MIN in '' | *[!0-9]*) RERUN_RETRY_MIN=30 ;; esac
+[ "$RERUN_RETRY_MIN" -ge 2 ] || RERUN_RETRY_MIN=2  # half of it is the least time between two tries
+MODE=${1:-}
+# look_again NAME: this script, the rerun only, in $RERUN_RETRY_MIN minutes. One timer per NAME: a
+# second one is refused while the first waits, so a resume cannot start a second chain of tries.
+look_again() {
+  systemd-run --user --collect --quiet --unit="whisipedia-index-rerun-$1" \
+    --on-active="${RERUN_RETRY_MIN}min" /bin/sh "$REPO/tools/lanes/resume-after-reboot.sh" --index-rerun ||
+    echo "no new timer for the index rerun (one is waiting already, or systemd-run failed: the next resume looks)"
+}
+# look_later: from the timer's own run, whose unit has the name of the try: a name of its own.
+look_later() { look_again "$1-$(date +%s)"; }
+# try_rerun N: the Nth try. Dated ten seconds back: the build marks its start seconds after this, and
+# this machine's clock is stepped back by seconds many times a day (check-in 2026-11-26, finding A).
+try_rerun() {
+  if mkdir -p "$S/index" && echo "$1" >"$PENDING.tmp" && touch -d '10 seconds ago' "$PENDING.tmp" &&
+     mv "$PENDING.tmp" "$PENDING"; then
+    systemctl --user start --no-block whisipedia-index.service ||
+      echo "<4>whisipedia-index.service not started" >&2
+    look_again "$1"
+  else
+    echo "<4>$PENDING cannot be written: the interrupted index build is left to its timer" >&2
+  fi
+}
+nightly_rerun() {
+  # A try from before the 14 hours a mark is good for is nobody's any more (first: a build of the
+  # next night must not settle it).
+  [ -z "$(find "$PENDING" -mmin +840 2>/dev/null)" ] || rm -f "$PENDING"
+  # A try the build answered: the rerun is spent, from the try's time.
+  if [ -f "$PENDING" ] && [ -n "$(find "$MARK" -newer "$PENDING" 2>/dev/null)" ]; then
+    touch -r "$PENDING" "$STAMP" && rm -f "$PENDING"
+  fi
+  if [ -f "$MARK" ] && ! grep -q '"ended"' "$MARK" &&
+     [ -n "$(find "$MARK" -mmin -840 2>/dev/null)" ] &&
+     systemctl --user is-enabled -q whisipedia-index.timer 2>/dev/null; then
+    tries=$(cat "$PENDING" 2>/dev/null || true)
+    case $tries in '' | *[!0-9]*) tries=0 ;; esac
+    case $(systemctl --user is-active whisipedia-index.service 2>/dev/null) in
+      active | activating | deactivating | reloading)
+        echo "the nightly index build is running: left alone"
+        # Running, and no mark yet (its doctor step, or the clock): the try is not settled.
+        if [ -f "$PENDING" ] && [ "$MODE" = --index-rerun ]; then look_later "$tries"; fi ;;
+      *)
+        if grep -qx 'whisipedia-index.service' "$S/jobs/yield-stopped" 2>/dev/null; then
+          mkdir -p "$S/index" && touch "$STAMP"
+          rm -f "$PENDING"
+          echo "the nightly index build was stopped for memory: it waits for its timer"
+        elif [ -f "$PENDING" ] && [ "$MODE" = --index-rerun ] &&
+             { [ -s "$S/jobs/yield-stopped" ] || ! mountpoint -q "$NAS"; }; then
+          # Not a try: jobs are stopped for memory (the build takes 6G), or the build's own check of
+          # the vault would fail. Looked at again; the 14 hours of the mark bound it.
+          echo "the rerun of the nightly index build waits: jobs are stopped for memory, or $NAS is not mounted"
+          look_later "$tries"
+        elif [ -n "$(find "$PENDING" -mmin -$((RERUN_RETRY_MIN / 2)) 2>/dev/null)" ]; then
+          # Not a try per resume (tools/wsp-yield runs one after every memory stop), and not a verdict
+          # on a try seconds old. Half the interval: the timer's clock runs up to a tenth fast here.
+          echo "the rerun of the nightly index build was tried less than $((RERUN_RETRY_MIN / 2)) minutes ago"
+          # After a reboot the try's timer is gone: armed again under its name (refused if it waits).
+          [ "$MODE" = --index-rerun ] || look_again "$tries"
+        elif [ -f "$PENDING" ] && [ "$tries" -ge "$RERUN_TRIES" ]; then
+          touch "$STAMP" && rm -f "$PENDING"
+          echo "<4>the interrupted nightly index build did not begin in $tries tries" \
+            "(the heavy lock was held each time?): it waits for its timer" >&2
+        elif [ -f "$PENDING" ]; then
+          echo "the rerun of the nightly index build did not begin (the heavy lock was held?):" \
+            "try $((tries + 1)) of $RERUN_TRIES"
+          try_rerun $((tries + 1))
+        elif [ -n "$(find "$STAMP" -mmin -1200 2>/dev/null)" ]; then
+          echo "the nightly index build was interrupted again within 20 hours of a rerun" \
+            "(or was stopped for memory): it waits for its timer"
+        else
+          echo "the nightly index build was interrupted: starting it again"
+          try_rerun 1
+        fi ;;
+    esac
+  else
+    rm -f "$PENDING"  # the build ended, its mark is too old, or the nightly timer is off: no rerun is owed
+  fi
+}
+if [ "$MODE" = --index-rerun ]; then  # from look_again's timer: only this
+  nightly_rerun
+  exit 0
+fi
+
 rm -f "$S/halted"  # tools/wsp-shutdown's, before the reboot: the library runs again
 
 waited=0
@@ -99,43 +217,8 @@ if [ -f "$S/jobs.conf" ]; then
     [ -z "$name" ] || start_saved "$name"
   done
 fi
-# The nightly build: cut short (a shutdown, a kill), it runs again now, not next night. 2026-11-10:
-# killed at 04:59 by a shutdown, nothing built until 04:43 the next day (the timer's Persistent=true
-# only replays a run that never started). The build keeps a mark (wsp_cli.ops.FULL_BUILD_MARK) with
-# "started", and "ended" on every way out it sees itself; killed, it leaves no "ended".
-#   - only a mark younger than 14 hours: later, the 04:30 timer is nearer, and a rerun would run
-#     through it;
-#   - only while the nightly timer is enabled (a lexical rebuild disables it) and no build runs;
-#   - at most once in 20 hours (index/rerun.stamp): a build that dies every time it runs, or that
-#     the owner stopped by hand, also leaves an open mark, and must not be started at every resume;
-#   - one that tools/wsp-yield stopped for memory waits for its timer, as before: the stamp is
-#     touched for it too, so it still waits after the list below is gone.
-# A build that failed by itself has "ended" and is left to the next night (tools/wsp-stall raises
-# index-missed when none finished cleanly for 36 hours).
-MARK=${WSP_INDEX_MARK:-${XDG_DATA_HOME:-$HOME/.local/share}/whisipedia/state/index-full-build.json}
-STAMP="$S/index/rerun.stamp"
-if [ -f "$MARK" ] && ! grep -q '"ended"' "$MARK" &&
-   [ -n "$(find "$MARK" -mmin -840 2>/dev/null)" ] &&
-   systemctl --user is-enabled -q whisipedia-index.timer 2>/dev/null; then
-  case $(systemctl --user is-active whisipedia-index.service 2>/dev/null) in
-    active | activating | deactivating | reloading)
-      echo "the nightly index build is running: left alone" ;;
-    *)
-      if grep -qx 'whisipedia-index.service' "$S/jobs/yield-stopped" 2>/dev/null; then
-        mkdir -p "$S/index" && touch "$STAMP"
-        echo "the nightly index build was stopped for memory: it waits for its timer"
-      elif [ -n "$(find "$STAMP" -mmin -1200 2>/dev/null)" ]; then
-        echo "the nightly index build was interrupted again within 20 hours of a rerun" \
-          "(or was stopped for memory): it waits for its timer"
-      elif mkdir -p "$S/index" && touch "$STAMP"; then
-        echo "the nightly index build was interrupted: starting it again"
-        systemctl --user start --no-block whisipedia-index.service ||
-          echo "<4>whisipedia-index.service not started" >&2
-      else
-        echo "<4>$STAMP cannot be written: the interrupted index build is left to its timer" >&2
-      fi ;;
-  esac
-fi
+# The nightly build, cut short: see nightly_rerun above.
+nightly_rerun
 # Jobs tools/wsp-yield stopped when the machine ran short of memory.
 # Those that could not be started stay listed for the next resume (removed with the rest, the list
 # lost them: 2026-10-26 review).
