@@ -94,7 +94,9 @@ class Offload:
     ) -> None:
         """``share``: this pool's calls read the library's share and nothing else, so "no such file"
         from one is the share not being mounted (503), not a bug (500). ``on_storage_error`` hears of
-        every call the share refused (the storage watch: health says so at once)."""
+        every call the share refused (the storage watch: health says so at once); not of a "no such
+        file", which one missing file also gives while the share answers: the watch's own look at the
+        roots tells a share that is not mounted, and health must not say "unreachable" for a file."""
         self.share = share
         self.on_storage_error = on_storage_error
         self.name = name
@@ -145,7 +147,7 @@ class Offload:
                 raise
             with self._lock:
                 self.storage_errors += 1
-            if self.on_storage_error is not None:
+            if self.on_storage_error is not None and is_storage_error(exc):
                 self.on_storage_error()
             log.warning("%s: storage did not answer: %s: %s", self.name, type(exc).__name__, exc)
             raise storage_unavailable() from None

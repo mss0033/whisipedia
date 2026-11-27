@@ -89,6 +89,17 @@ def test_the_pool_counts_what_the_share_refused() -> None:
             assert pool.storage_errors == 1
             assert heard == [1], "the storage watch hears of it"
             assert await pool.run(lambda: 7) == 7
+
+            # "No such file" in the share's pool: try again (the share may not be mounted), but one
+            # missing file does not make the storage unreachable in /v1/health: the watch looks itself.
+            def missing() -> None:
+                raise FileNotFoundError(errno.ENOENT, "No such file", "/mnt/share/library/x/y.parquet")
+
+            with pytest.raises(ApiError) as caught:
+                await pool.run(missing)
+            assert (caught.value.status, caught.value.code) == (503, "storage_unavailable")
+            assert pool.storage_errors == 2
+            assert heard == [1], "the watch is not told of a missing file"
         finally:
             pool.close()
 

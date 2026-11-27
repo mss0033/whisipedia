@@ -94,7 +94,11 @@ class StorageWatch:
             return "ok" if self._ok and not stuck else "unreachable"
 
     def start(self) -> None:
-        if not self.roots or (self._thread is not None and self._thread.is_alive()):
+        if not self.roots:
+            return
+        # A thread told to stop may still be alive for a moment (it ends at its next wait): it does
+        # not count, or a start right after a stop left no watch at all.
+        if self._thread is not None and self._thread.is_alive() and not self._stop.is_set():
             return
         self._stop = threading.Event()
         self._thread = threading.Thread(

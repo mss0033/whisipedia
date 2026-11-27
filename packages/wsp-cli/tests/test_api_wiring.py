@@ -252,7 +252,12 @@ def test_the_api_starts_and_answers_with_the_nas_away(
     cfg: dict[str, Any] = {
         "api": {"backend": "real"},
         "vault": {"root": str(share / "whisipedia")},
-        "index": {"root": str(index), "refinery_root": str(share / "whisipedia" / "index" / "refinery")},
+        "index": {
+            "root": str(index),
+            "refinery_root": str(share / "whisipedia" / "index" / "refinery"),
+            # As on the machine (ADR-0011): the change feed's archive is on the share too.
+            "changes_archive": str(share / "whisipedia" / "index" / "changes-archive"),
+        },
         "orchestrator": {"state_db": str(tmp_path / "state" / "orchestrator.sqlite3")},
         "oracle": {"enabled": False, "spelling": False},
     }
@@ -274,6 +279,8 @@ def test_the_api_starts_and_answers_with_the_nas_away(
                 answer = c.get(url)  # the first use of every backend
                 assert answer.status_code == 503, (url, answer.status_code, answer.text)
                 assert answer.headers.get("retry-after"), url
+            # The feed is on the local disk; its archive on the share is not read for the newest rows.
+            assert c.get("/v1/changes").status_code == 200
     finally:
         services.changes.close()
         services.index.close()
