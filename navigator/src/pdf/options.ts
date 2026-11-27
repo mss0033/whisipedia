@@ -63,6 +63,14 @@ export const RANGE_FILE_ASK = 256 * 1024 * 1024;
 /** Above this the view does not open a file at all. */
 export const RANGE_FILE_MAX = 1024 * 1024 * 1024;
 
+/**
+ * Most pages a file may say it has. The view makes a holder for every page before it draws one,
+ * and a file can claim any number in a few bytes (a page tree whose `/Count` lies): 200,000 claimed
+ * pages took 200 MB, three million hung the tab (verification, 2026-11-27). The longest real
+ * documents of the library are a few thousand pages.
+ */
+export const MAX_PAGES = 20000;
+
 export interface PdfDataUrls {
   cMapUrl: string;
   standardFontDataUrl: string;
@@ -135,8 +143,11 @@ export function viewerOptions<T extends object>(parts: T) {
     textLayerMode: TEXT_LAYER_ENABLE,
     annotationMode: ANNOTATION_MODE_ENABLE,
     annotationEditorMode: ANNOTATION_EDITOR_DISABLE,
-    // Annotation icons would be fetched from here; the view draws no icon annotations' images.
-    imageResourcesPath: '',
+    // pdf.js makes an <img> for a note without a drawing of its own, at this prefix + a name the
+    // file chooses: with '' that was a request to any path of our origin the file cared to name
+    // (`/Name /..#2Fv1#2Fsearch…`), although the note itself is hidden. As a `data:` address it is
+    // an empty picture and no request at all.
+    imageResourcesPath: 'data:,',
     maxCanvasPixels: MAX_PAGE_PIXELS,
     enableDetailCanvas: true,
     // Text that looks like a URL is not turned into a link: only the file's own link annotations

@@ -46,6 +46,21 @@ function pixel(page: Page, n: number, x: number, y: number): Promise<number[] | 
   );
 }
 
+/** A PDF written by hand: objects 1..n (the first is the catalog) and a true cross-reference table. */
+function handPdf(objects: string[]): Buffer {
+  let text = '%PDF-1.7\n';
+  const at: number[] = [];
+  objects.forEach((body, i) => {
+    at.push(text.length);
+    text += `${i + 1} 0 obj\n${body}\nendobj\n`;
+  });
+  const xref = text.length;
+  text += `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n`;
+  for (const o of at) text += `${String(o).padStart(10, '0')} 00000 n \n`;
+  text += `trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF\n`;
+  return Buffer.from(text, 'latin1');
+}
+
 function requestLog(page: Page): string[] {
   const seen: string[] = [];
   page.on('response', (r) => {
@@ -561,6 +576,55 @@ test.describe('files that do not open', () => {
     await view(nav).getByRole('button', { name: 'Leave it closed' }).click();
     await expect(view(nav).locator('.pdfv-error')).toHaveAttribute('data-kind', 'password');
     await expect.poll(() => page.workers().length, { timeout: 10_000 }).toBe(0);
+    // Not for good: the reader who finds the password is asked again.
+    await view(nav).getByRole('button', { name: 'Try again' }).click();
+    await expect(view(nav).getByLabel('Password for this PDF')).toBeVisible();
+  });
+
+  test('a file that claims millions of pages is not laid out', async ({ page, nav }) => {
+    // Two real pages; the page tree says three million (a holder per page would hang the tab).
+    const bytes = handPdf([
+      '<< /Type /Catalog /Pages 2 0 R >>',
+      '<< /Type /Pages /Kids [3 0 R 5 0 R] /Count 3000001 >>',
+      '<< /Type /Pages /Parent 2 0 R /Kids [4 0 R] /Count 3000000 >>',
+      '<< /Type /Page /Parent 3 0 R /MediaBox [0 0 612 792] >>',
+      '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>',
+    ]);
+    await page.route('**/v1/files/**', (route) =>
+      route.fulfill({ status: 200, contentType: 'application/pdf', body: bytes }),
+    );
+    await openOriginal(nav, HARBOURS);
+    const error = view(nav).locator('.pdfv-error');
+    await expect(error).toHaveAttribute('data-kind', 'large', { timeout: 15_000 });
+    await expect(error).toContainText('too large to show here');
+    await expect(error.getByRole('link', { name: 'Download it' })).toBeVisible();
+    await expect(nav.main.locator('.pdfViewer')).toHaveCount(0);
+    await expect.poll(() => page.workers().length, { timeout: 10_000 }).toBe(0);
+  });
+
+  test('a note’s icon named by the file asks the library for nothing', async ({ page, nav }) => {
+    // A note without a drawing of its own gets an <img> whose address pdf.js builds from the
+    // file's own /Name: here one that would climb to another route of the library.
+    const bytes = handPdf([
+      '<< /Type /Catalog /Pages 2 0 R >>',
+      '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+      '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Annots [4 0 R] >>',
+      '<< /Type /Annot /Subtype /Text /Rect [40 700 60 720] /Contents (note) /Name /x#2F..#2Fv1#2Fnote-icon-probe >>',
+    ]);
+    const asked: string[] = [];
+    page.on('request', (r) => asked.push(new URL(r.url()).pathname));
+    await page.route('**/v1/files/**', (route) =>
+      route.fulfill({ status: 200, contentType: 'application/pdf', body: bytes }),
+    );
+    await openOriginal(nav, HARBOURS);
+    await ready(nav);
+    const icon = nav.main.locator('.annotationLayer section img');
+    await expect(icon).toHaveCount(1);
+    expect(await icon.getAttribute('src')).toMatch(/^data:,/);
+    await expect(icon).toBeHidden();
+    // The picture has finished loading (an empty one): had it asked the library, it has by now.
+    await expect.poll(() => icon.evaluate((el: HTMLImageElement) => el.complete)).toBe(true);
+    expect(asked.filter((s) => /annotation-|note-icon-probe/.test(s))).toEqual([]);
   });
 
   test.describe('when the worker cannot start', () => {

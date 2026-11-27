@@ -22,7 +22,13 @@ import {
 import { PdfMemory, type PdfPlace } from './memory.ts';
 import type { PdfMountOptions } from './mount.ts';
 import { type OpenedPdf, openPdf } from './open.ts';
-import { RANGE_FILE_ASK, RANGE_FILE_MAX, viewerOptions, WHOLE_FILE_MAX } from './options.ts';
+import {
+  MAX_PAGES,
+  RANGE_FILE_ASK,
+  RANGE_FILE_MAX,
+  viewerOptions,
+  WHOLE_FILE_MAX,
+} from './options.ts';
 import { type OutlineItem, pdfOutline } from './outline.ts';
 import { parsePageEntry, pdfToolbar, type ScaleMode, type Toolbar } from './toolbar.ts';
 
@@ -179,7 +185,9 @@ export function mountPdf(slot: HTMLElement, opts: PdfMountOptions): PdfMount {
     // not a silence under "Opening the PDF…".
     if (e.kind === 'stopped') e = new PdfError('network', e.message);
     setState('error');
-    const retry = e.kind === 'busy' || e.kind === 'network' || e.kind === 'worker';
+    // A locked file left closed can be asked for again (the reader finds the password later).
+    const retry =
+      e.kind === 'busy' || e.kind === 'network' || e.kind === 'worker' || e.kind === 'password';
     const kind = e.kind as Exclude<PdfFailure, 'stopped'>;
     keepFocus(() =>
       status.replaceChildren(
@@ -208,6 +216,8 @@ export function mountPdf(slot: HTMLElement, opts: PdfMountOptions): PdfMount {
         autocomplete: 'off',
         'aria-label': 'Password for this PDF',
       });
+      const gone = () => resolve(null);
+      life.addEventListener('abort', gone, { once: true });
       const form = h(
         'form',
         { class: 'notice pdfv-locked' },
@@ -222,7 +232,10 @@ export function mountPdf(slot: HTMLElement, opts: PdfMountOptions): PdfMount {
         ' ',
         h('button', { type: 'submit', class: 'btn btn-small' }, 'Open'),
         ' ',
-        action('Leave it closed', () => resolve(null)),
+        action('Leave it closed', () => {
+          life.removeEventListener('abort', gone);
+          resolve(null);
+        }),
         ' ',
         download(),
       );
@@ -232,8 +245,6 @@ export function mountPdf(slot: HTMLElement, opts: PdfMountOptions): PdfMount {
         waiting('Opening the PDF…');
         resolve(input.value);
       });
-      const gone = () => resolve(null);
-      life.addEventListener('abort', gone, { once: true });
       form.addEventListener('submit', () => life.removeEventListener('abort', gone));
       const had = root.contains(document.activeElement);
       status.replaceChildren(form);
@@ -571,6 +582,17 @@ export function mountPdf(slot: HTMLElement, opts: PdfMountOptions): PdfMount {
       const pdf = await openPdf(src, { life: mine.signal, password: askPassword });
       if (!current()) {
         void pdf.close();
+        return;
+      }
+      // Before a holder is made for each page: a file may claim millions in a few bytes.
+      const claimed = pdf.doc.numPages;
+      if (!(Number.isInteger(claimed) && claimed >= 1 && claimed <= MAX_PAGES)) {
+        void pdf.close();
+        fail(
+          claimed > MAX_PAGES
+            ? new PdfError('large', `the file says it has ${claimed} pages`)
+            : new PdfError('damaged', `the file says it has ${claimed} pages`),
+        );
         return;
       }
       opened = pdf;

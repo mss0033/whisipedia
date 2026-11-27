@@ -13,7 +13,7 @@ export type PdfFailure =
   | 'network' // any other failed request
   | 'damaged' // not a PDF, or one pdf.js cannot read
   | 'password' // locked, and no (right) password was given
-  | 'large' // cannot be sent in pieces and is too big to read whole
+  | 'large' // cannot be sent in pieces and is too big to read whole, or claims too many pages
   | 'stopped'; // the page went away
 
 export class PdfError extends Error {

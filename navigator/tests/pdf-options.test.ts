@@ -103,7 +103,7 @@ describe('what the PDF view hands to pdf.js', () => {
       textLayerMode: 1,
       annotationMode: 1,
       annotationEditorMode: -1,
-      imageResourcesPath: '',
+      imageResourcesPath: 'data:,',
       maxCanvasPixels: MAX_PAGE_PIXELS,
       enableDetailCanvas: true,
       enableAutoLinking: false,
