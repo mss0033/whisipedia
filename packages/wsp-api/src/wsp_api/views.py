@@ -38,6 +38,7 @@ from wsp_api.schemas import Change, DocRef, DocumentLink, SourceInfo, VaultLocat
 from wsp_api.seams import DocumentFields, VaultView, full_generation
 from wsp_api.services import ApiSettings, Services
 from wsp_api.snapshot import LibrarySnapshot, LibraryState, StateSettings
+from wsp_api.storage import StorageWatch
 from wsp_api.zim import BookIndex, ZimAssetStore
 from wsp_api.zimpool import ZimProcessPool
 from wsp_api.zimread import InProcessZimReader, ZimReader, ZimUnavailable
@@ -122,7 +123,9 @@ class Library:
         # Pages that are not documents (:mod:`wsp_core.listing`): the one rule search, Random, the start
         # page and What's New ask, so a page hidden from one is hidden from all.
         self.junk = JunkRules(services.source)
+        self.storage = StorageWatch(services.storage_roots)  # /v1/health, and 404s while it is away
         self.state = LibraryState(
+            storage_ok=self.storage.look if services.storage_roots else None,
             vault=services.vault,
             specs=services.sources,
             catalog=self.catalog,
@@ -162,6 +165,8 @@ class Library:
             queue=settings.nas_queue,
             timeout=settings.nas_timeout_seconds,
             name="nas",
+            share=True,
+            on_storage_error=self.storage.mark_away,
         )
         self.searches = Offload(
             workers=settings.search_workers,

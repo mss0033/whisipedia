@@ -32,7 +32,7 @@ from pathlib import Path
 from types import MethodType
 from typing import Protocol, cast
 
-from wsp_api.errors import ApiError
+from wsp_api.errors import ApiError, storage_unavailable
 from wsp_api.schemas import OpsStatus, ProposalInfo
 from wsp_api.seams import OpsProvider, VaultView, load_generation
 from wsp_core.ids import make_doc_id
@@ -306,8 +306,11 @@ class LibraryState:
         ops: OpsProvider | None,
         clock: Callable[[], datetime],
         settings: StateSettings,
+        storage_ok: Callable[[], bool] | None = None,
     ) -> None:
         self.settings = settings
+        self._storage_ok = storage_ok
+        self._catalog = catalog
         self._vault = vault
         self._specs = list(specs)
         self._ledger = ledger
@@ -319,7 +322,7 @@ class LibraryState:
         bg = settings.background
         self.core = Refreshed(
             "snapshot",
-            lambda: build_snapshot(vault, self._specs, catalog, self.core.peek()),
+            self._build_snapshot,
             every=settings.snapshot_seconds,
             background=bg,
         )
@@ -376,6 +379,18 @@ class LibraryState:
         if self.background and self.core.ready:
             return fn()
         return await asyncio.to_thread(fn)
+
+    def _build_snapshot(self) -> LibrarySnapshot:
+        """A snapshot is not built from a share that is away. Not mounted, its folders read as empty
+        without an error: the build would publish a library with nothing in it, and save that to the
+        cache file a restart serves from (2026-11-26 review). The one in hand stays; with none, the
+        answer is "try again"."""
+        previous = self.core.peek()
+        if self._storage_ok is not None and not self._storage_ok():
+            if previous is None:
+                raise storage_unavailable()
+            return previous
+        return build_snapshot(self._vault, self._specs, self._catalog, previous)
 
     def _build_ops(self) -> OpsStatus | None:
         return None if self._ops_provider is None else self._ops_provider.status(self._clock())

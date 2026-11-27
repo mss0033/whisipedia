@@ -429,6 +429,8 @@ export interface Health {
   api_version: string;
   /** Number of sources in the registry. */
   sources: number;
+  /** Whether the library's storage answers. While it is unreachable the API stays up and answers 503 `storage_unavailable` (with Retry-After) for what it cannot read. */
+  storage: 'ok' | 'unreachable';
 }
 
 export interface HeldRelease {

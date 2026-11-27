@@ -14,6 +14,7 @@ not keep the process from exiting (``concurrent.futures.ThreadPoolExecutor`` joi
 from __future__ import annotations
 
 import asyncio
+import logging
 import queue
 import threading
 import time
@@ -22,9 +23,11 @@ from collections.abc import Callable
 from concurrent.futures import Future, wait
 from typing import Any
 
-from wsp_api.errors import ApiError
+from wsp_api.errors import RETRY_AFTER, ApiError, is_storage_error, storage_unavailable
 
-RETRY_AFTER = "5"
+log = logging.getLogger(__name__)
+
+__all__ = ["RETRY_AFTER", "DaemonPool", "LinkChecks", "Offload"]  # RETRY_AFTER: wsp_api.errors'
 
 _Job = tuple[Callable[[], Any], Future[Any]] | None
 
@@ -80,8 +83,21 @@ class DaemonPool:
 
 class Offload:
     def __init__(
-        self, *, workers: int = 8, queue: int = 32, timeout: float = 20.0, name: str = "nas"
+        self,
+        *,
+        workers: int = 8,
+        queue: int = 32,
+        timeout: float = 20.0,
+        name: str = "nas",
+        share: bool = False,
+        on_storage_error: Callable[[], None] | None = None,
     ) -> None:
+        """``share``: this pool's calls read the library's share and nothing else, so "no such file"
+        from one is the share not being mounted (503), not a bug (500). ``on_storage_error`` hears of
+        every call the share refused (the storage watch: health says so at once)."""
+        self.share = share
+        self.on_storage_error = on_storage_error
+        self.name = name
         self.timeout = timeout
         self.capacity = workers + queue
         self._slots = threading.BoundedSemaphore(self.capacity)
@@ -90,6 +106,7 @@ class Offload:
         self.admitted = 0  # calls in the pool now (running or queued)
         self.shed = 0
         self.timed_out = 0
+        self.storage_errors = 0
 
     def _release(self, _: Future[Any]) -> None:
         with self._lock:
@@ -121,6 +138,17 @@ class Offload:
             raise ApiError(
                 503, "timeout", "the library storage did not answer in time", retry_after=RETRY_AFTER
             ) from None
+        except OSError as exc:
+            # The share is away (EHOSTDOWN, EIO...) or, for a pool that reads only it, not mounted: an
+            # answer to try again, not a 500 (2026-11-18: the watchdog restarted the API for those).
+            if not is_storage_error(exc, missing=self.share):
+                raise
+            with self._lock:
+                self.storage_errors += 1
+            if self.on_storage_error is not None:
+                self.on_storage_error()
+            log.warning("%s: storage did not answer: %s: %s", self.name, type(exc).__name__, exc)
+            raise storage_unavailable() from None
 
     def close(self) -> None:
         self._pool.close()

@@ -4,7 +4,7 @@ import subprocess
 import sys
 import threading
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pytest
 import yaml
@@ -192,3 +192,105 @@ def test_cli_commands_do_not_import_the_server_stack() -> None:
     )
     out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True)
     assert out.stdout.strip() == ""
+
+
+# --- the API starts and stays up with the NAS away (2026-11-18) ---------------------------------------
+# 17:58:54-18:01:32 EST: six starts in a row died in open_documents' `mkdir` of the Refinery root,
+# "OSError: [Errno 112] Host is down: '/mnt/z/whisipedia/index/refinery'", until the share was back.
+
+
+def _share_away(monkeypatch: pytest.MonkeyPatch, share: Path, code: int) -> list[str]:
+    """Every look at a path under ``share`` raises ``OSError(code)``, as a CIFS mount whose server is
+    away does; returns the list the refused calls are noted in."""
+    import builtins
+    import io
+    import os
+
+    refused: list[str] = []
+    prefix = str(share)
+
+    def guard(name: str, real: Any) -> Any:
+        def call(path: Any, *args: Any, **kwargs: Any) -> Any:
+            text = ""
+            if isinstance(path, str | bytes | os.PathLike):
+                text = os.fsdecode(cast("str | bytes | os.PathLike[str]", path))
+            if text == prefix or text.startswith(prefix + os.sep):
+                refused.append(f"{name} {text}")
+                raise OSError(code, os.strerror(code), text)
+            return real(path, *args, **kwargs)
+
+        return call
+
+    for name in ("stat", "lstat", "mkdir", "listdir", "scandir", "open", "access"):
+        monkeypatch.setattr(os, name, guard(name, getattr(os, name)))
+    opener = guard("open", builtins.open)
+    monkeypatch.setattr(builtins, "open", opener)
+    monkeypatch.setattr(io, "open", opener)
+    return refused
+
+
+@pytest.mark.parametrize("code", [112, 5, 2])  # EHOSTDOWN, EIO; ENOENT: the share is not mounted
+def test_the_api_starts_and_answers_with_the_nas_away(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, code: int
+) -> None:
+    from dataclasses import replace
+
+    from starlette.testclient import TestClient
+
+    from wsp_api import create_app
+    from wsp_vault.signing import Ed25519Signer
+
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
+    key = tmp_path / "xdg" / "whisipedia" / bootstrap.SIGNING_KEY_NAME  # on local disk, as on the machine
+    key.parent.mkdir(parents=True)
+    key.write_bytes(Ed25519Signer.generate().private_pem())
+    share = tmp_path / "share"  # the mount point
+    share.mkdir()
+    index = tmp_path / "index"
+    index.mkdir()
+    SqliteChangeFeed(index / "changes.sqlite").close()
+    cfg: dict[str, Any] = {
+        "api": {"backend": "real"},
+        "vault": {"root": str(share / "whisipedia")},
+        "index": {"root": str(index), "refinery_root": str(share / "whisipedia" / "index" / "refinery")},
+        "orchestrator": {"state_db": str(tmp_path / "state" / "orchestrator.sqlite3")},
+        "oracle": {"enabled": False, "spelling": False},
+    }
+    refused: list[str] = []
+    if code != 2:  # ENOENT is the real thing: nothing under the mount point
+        (share / "whisipedia" / "library").mkdir(parents=True)
+        refused = _share_away(monkeypatch, share / "whisipedia", code)
+    lay = bootstrap.layout()
+    services = bootstrap.build_services(cfg, lay)  # the start-up: it must not need the share
+    try:
+        assert services.storage_roots == (share / "whisipedia", share / "whisipedia" / "index" / "refinery")
+        settings = replace(bootstrap.serve_settings(cfg, lay), background=False)
+        app = create_app(services, settings)
+        with TestClient(app, base_url="http://127.0.0.1:8737", raise_server_exceptions=False) as c:
+            assert app.state.storage.look() is False
+            health = c.get("/v1/health")
+            assert (health.status_code, health.json()["storage"]) == (200, "unreachable")
+            for url in ("/v1/portal", "/v1/random", "/v1/sources", "/v1/documents/wsp%3Ax%2Fy"):
+                answer = c.get(url)  # the first use of every backend
+                assert answer.status_code == 503, (url, answer.status_code, answer.text)
+                assert answer.headers.get("retry-after"), url
+    finally:
+        services.changes.close()
+        services.index.close()
+    if code == 2:
+        assert list(share.iterdir()) == [], "nothing is made on the local disk under the mount point"
+    else:
+        assert refused, "the share was asked, and refused"
+
+
+def test_auto_takes_a_vault_that_does_not_answer_for_the_real_library(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``api.backend = "auto"``: "Host is down" from the vault root raised out of the start-up; it must
+    not pick the sample library either, which would answer for a library that is only away."""
+    vault = tmp_path / "share" / "whisipedia"
+    vault.mkdir(parents=True)
+    cfg: dict[str, Any] = {"api": {"backend": "auto"}, "vault": {"root": str(vault)}}
+    assert bootstrap.real_backends_available(cfg)
+    _share_away(monkeypatch, vault, 112)
+    assert bootstrap.real_backends_available(cfg)

@@ -44,6 +44,9 @@ class Services:
     queries: QueryLog | None = None  # None: searches are not logged
     speller: SpellingCorrector | None = None  # None: no "did you mean"
     translator: Translator | None = None  # None: /v1/translate says translation is not available
+    # The roots of the library's storage (the NAS share), watched for /v1/health (wsp_api.storage).
+    # Empty: there is none to lose (the sample library).
+    storage_roots: tuple[Path, ...] = ()
     _by_id: dict[str, SourceSpec] = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:

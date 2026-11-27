@@ -149,15 +149,18 @@ def create_app(services: Services, settings: ApiSettings | None = None) -> FastA
     settings = settings or ApiSettings()
     memory.start_tracing_from_env()  # WSP_DIAG_TRACEMALLOC: where Python memory goes (/v1/system/memory)
     lib = Library(services, settings)
+    storage = lib.storage
 
     @contextlib.asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncGenerator[None]:
         if settings.background:
+            storage.start()
             lib.state.start()
             threading.Thread(target=_warm_search, args=(services,), name="search-warm", daemon=True).start()
         try:
             yield
         finally:
+            storage.stop()
             lib.close()
 
     app = WspApp(
@@ -172,6 +175,7 @@ def create_app(services: Services, settings: ApiSettings | None = None) -> FastA
         lifespan=lifespan,
     )
     app.state.library = lib
+    app.state.storage = storage  # wsp_api.errors: a 404 while the storage is away is a 503
     install_error_handlers(app)
 
     async def zim_unavailable(_: Request, exc: Exception) -> Response:
@@ -248,7 +252,7 @@ def _v1(lib: Library, settings: ApiSettings) -> APIRouter:
     @r.head("/health", include_in_schema=False)  # monitors probe with HEAD
     @r.get("/health", tags=["meta"])
     async def health() -> Health:
-        return Health(sources=len(s.sources))
+        return Health(sources=len(s.sources), storage=lib.storage.state())  # never asks the share itself
 
     # --- Sources --------------------------------------------------------------------------------
 

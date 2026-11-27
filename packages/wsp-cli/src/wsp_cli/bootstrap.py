@@ -334,7 +334,14 @@ def real_backends_available(cfg: Mapping[str, Any]) -> bool:
     if backend == "sample":
         return False
     root = paths(cfg).vault_root
-    return root is not None and root.is_dir()
+    if root is None:
+        return False
+    try:
+        return root.is_dir()
+    except OSError:
+        # A vault that is configured and does not answer (the NAS away: EHOSTDOWN, EIO) is the real
+        # library, unreachable for now; the API starts on it and answers 503 until it is back.
+        return True
 
 
 # --- signer ---------------------------------------------------------------------------------------
@@ -648,12 +655,17 @@ def indexed_titles(cfg: Mapping[str, Any]) -> TitleSources:
     return indexed_title_sources(p.refinery, root / "work", state, read_mb_per_sec=rate)
 
 
-def open_documents(cfg: Mapping[str, Any]) -> ParquetDocumentStore:
+def open_documents(cfg: Mapping[str, Any], *, create: bool = True) -> ParquetDocumentStore:
+    """``create=False`` (the API): the Refinery root is not made, nor looked at. It is on the NAS: with
+    the share away the ``mkdir`` raised "Host is down" and six starts of the API died in it
+    (2026-11-18); with the share not mounted it made the folders on the local disk, under the mount
+    point. A reader needs neither: a root that is not there has no generations."""
     from wsp_index import ParquetDocumentStore, ensure_local
 
     p = paths(cfg)
     ensure_local(p.require_index())
-    p.refinery.mkdir(parents=True, exist_ok=True)
+    if create:
+        p.refinery.mkdir(parents=True, exist_ok=True)
     return ParquetDocumentStore(p.refinery, map_root=p.refinery_maps)
 
 
@@ -693,7 +705,8 @@ def build_services(cfg: Mapping[str, Any], lay: Layout) -> Services:
         memoize_domains(vault)  # TODO(vault): FileVault.domain_of lists the NAS on every call
         changes = open_feed_read_only(cfg)
         live = [s for s in specs if s.status is not SourceStatus.EXCLUDED]
-        documents = open_documents(cfg)  # one store: documents and search snippets share its caches
+        # One store: documents and search snippets share its caches. Not created: see open_documents.
+        documents = open_documents(cfg, create=False)
         oracle = build_oracle(
             cfg,
             lexical=open_index(cfg, specs, documents=documents),
@@ -718,6 +731,7 @@ def build_services(cfg: Mapping[str, Any], lay: Layout) -> Services:
             else None,
             speller=open_speller(cfg),
             translator=open_translator(cfg),
+            storage_roots=tuple(dict.fromkeys((vault.root, paths(cfg).refinery))),
         )
 
     from wsp_api.testing.fakes import (

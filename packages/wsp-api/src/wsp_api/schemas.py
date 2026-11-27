@@ -88,6 +88,11 @@ class Health(_Wire):
     status: Literal["ok"] = "ok"
     api_version: str = API_VERSION
     sources: int = Field(description="Number of sources in the registry.")
+    storage: Literal["ok", "unreachable"] = Field(
+        default="ok",
+        description="Whether the library's storage answers. While it is unreachable the API stays up "
+        "and answers 503 `storage_unavailable` (with Retry-After) for what it cannot read.",
+    )
 
 
 # --- Sources & generations ---------------------------------------------------------------------
