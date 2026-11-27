@@ -477,13 +477,95 @@ def test_an_ingest_run_log_times_each_version_and_its_seal(
     assert rc == 0
     rows = [json.loads(line) for line in log.path.read_text(encoding="utf-8").splitlines()]
     ends = {r["phase"]: r for r in rows if r.get("event") == "phase-end"}
-    assert set(ends) == {"ingest-version", "seal"}
+    assert set(ends) == {"ingest-version", "seal", "library-docs"}
     assert (ends["ingest-version"]["source"], ends["ingest-version"]["status"]) == ("big", "ingested")
     assert ends["ingest-version"]["files"] == 2
     assert ends["ingest-version"]["bytes"] == len(A) + len(B)
     assert ends["seal"]["seconds"] <= ends["ingest-version"]["seconds"]
     # The progress lines are in the log too.
     assert any(r.get("logger") == "wsp.ingest.progress" and "adopting 2 file(s)" in r["msg"] for r in rows)
+
+
+def test_the_library_pages_are_written_after_the_ingest_lock_is_released(
+    vault: tuple[Path, Downloads], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Check-in 2026-11-26: README/CATALOG read every manifest of the vault with the ingest lock held,
+    and three ingests waited up to 3.5 hours behind one. They are written once the lock is released,
+    one writer at a time under their own lock."""
+    from wsp_cli import locks
+
+    root, _ = vault
+    assert run()[0] == bulk.EXIT_OK
+    args = argparse.Namespace(
+        config_dir=None,
+        source="big",
+        version=None,
+        partition=None,
+        dry_run=False,
+        offline=True,
+        json=False,
+        settle_seconds=0,
+        allow_mirror=False,
+        max_seconds=None,
+    )
+    lock_dir = ops._lock_dir(ops._context(args)[1])  # pyright: ignore[reportPrivateUsage]
+    seen: list[str] = []
+    real = ops.write_library_docs
+
+    def watched(*a: Any, **kw: Any) -> list[Path]:
+        with locks.exclusive(lock_dir, locks.INGEST):  # free: another ingest could start now
+            seen.append("ingest free")
+        with pytest.raises(locks.LockHeldError), locks.exclusive(lock_dir, locks.DOCS):
+            pass
+        seen.append("docs held")
+        return real(*a, **kw)
+
+    monkeypatch.setattr(ops, "write_library_docs", watched)
+    assert ops.cmd_ingest(args, io.StringIO()) == 0
+    assert seen == ["ingest free", "docs held"]
+    assert "big" in (root / "CATALOG.csv").read_text()
+    with locks.exclusive(lock_dir, locks.DOCS):  # released at the end
+        pass
+
+    # A run that changes nothing writes no pages ...
+    seen.clear()
+    assert ops.cmd_ingest(args, io.StringIO()) == 0
+    assert seen == []
+
+    # ... unless they are owed. A pass the share refuses does not fail the ingest (sealed and promoted
+    # by then; a lane would take the exit for a failed ingest), and leaves the flag.
+    dirty = lock_dir / ops.DOCS_DIRTY
+    assert not dirty.exists()
+
+    def refused(*a: Any, **kw: Any) -> list[Path]:
+        raise OSError(112, "Host is down")
+
+    dirty.touch()
+    monkeypatch.setattr(ops, "write_library_docs", refused)
+    assert ops.cmd_ingest(args, io.StringIO()) == 0
+    assert dirty.exists()
+
+    # An ingest that finds another writing the pages leaves: the holder looks at the flag again.
+    monkeypatch.setattr(ops, "DOCS_WAIT", 0.0)
+    monkeypatch.setattr(ops, "write_library_docs", watched)
+    with locks.exclusive(lock_dir, locks.DOCS):
+        assert ops.cmd_ingest(args, io.StringIO()) == 0
+    assert seen == []
+    assert dirty.exists()
+
+    # A seal that comes during a pass is in the pages: the writer goes over the vault once more.
+    passes: list[int] = []
+
+    def sealed_meanwhile(*a: Any, **kw: Any) -> list[Path]:
+        passes.append(len(passes))
+        if len(passes) == 1:
+            dirty.touch()
+        return real(*a, **kw)
+
+    monkeypatch.setattr(ops, "write_library_docs", sealed_meanwhile)
+    assert ops.cmd_ingest(args, io.StringIO()) == 0
+    assert passes == [0, 1]
+    assert not dirty.exists()
 
 
 def test_a_file_without_size_or_checksum_must_read_to_count_as_whole(tmp_path: Path) -> None:

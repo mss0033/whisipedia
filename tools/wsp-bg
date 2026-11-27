@@ -7,13 +7,15 @@
 #   tools/wsp-bg --fetch collections-cia -- tools/lanes/lane-run.sh lane-cia cia-reading-room b0001
 #
 # The unit is whisipedia-job-NAME (journalctl --user -u whisipedia-job-NAME); a second start with the
-# same NAME is refused while the first runs. MEMORY_MAX defaults to 4G (1G with --fetch); MemoryHigh is
+# same NAME is refused while the first runs. MEMORY_MAX defaults to 4G (1536M with --fetch); MemoryHigh is
 # set lower so the job is slowed down (reclaim) before it is killed. A MEMORY_MAX at or above the
 # slice's MemoryHigh is refused: one job alone would throttle every other job in the slice (audit
 # 2026-10-12, H1). Budgets: deploy/systemd/whisipedia-background.slice.
 #
 # --fetch: a download job (collection lanes): runs in whisipedia-background-fetch.slice, the fetch
 # sub-budget, and never takes the heavy lock; its MEMORY_MAX must be below that slice's MemoryHigh.
+# The default was 1G (MemoryHigh 768M) until 2026-11-26: the ingests the lanes run peaked at 780-926 MB
+# and were throttled for hours a day. 1536M is what the maps lane already ran with.
 #
 # The job holds the machine-wide "heavy" lock (<lock dir>/heavy.lock, the lock the orchestrator's
 # refine/index/profile units and `wsp index build|rank|spell|catalog` take), so heavy jobs never run
@@ -40,7 +42,7 @@ while [ $# -gt 0 ]; do
   case $1 in
     --no-heavy-lock) lock=0; shift ;;
     --wait) wait=1; shift ;;
-    --fetch) lock=0; slice=whisipedia-background-fetch.slice; max=1G; shift ;;
+    --fetch) lock=0; slice=whisipedia-background-fetch.slice; max=1536M; shift ;;
     *) break ;;
   esac
 done

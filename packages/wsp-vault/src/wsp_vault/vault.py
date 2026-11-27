@@ -63,8 +63,9 @@ from collections import OrderedDict, deque
 from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import suppress
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, cast
 
 import blake3
@@ -255,6 +256,32 @@ def has_signed_content(root: Path) -> bool:
 def _unique(path: Path) -> Path:
     """``path`` if free, else ``path`` with a random suffix (quarantine and prune never overwrite)."""
     return path if not path.exists() else temp_path(path).with_suffix("")
+
+
+@dataclass(frozen=True, slots=True)
+class GenerationSummary:
+    """What the catalogue says of one generation: counts, not its files
+    (:meth:`FileVault.generation_summaries`)."""
+
+    generation_id: str
+    status: GenerationStatus
+    files: int
+    size: int  # bytes of its data files
+    suffixes: frozenset[str]  # lower-case file suffixes of its data files ("" left out)
+    sealed_at: datetime | None
+
+
+def _summary(
+    generation_id: str, status: GenerationStatus, entries: Iterable[ManifestEntry], sealed_at: datetime | None
+) -> GenerationSummary:
+    files = size = 0
+    suffixes: set[str] = set()
+    for entry in entries:
+        files += 1
+        size += entry.size
+        suffixes.add(PurePosixPath(entry.path).suffix.lower())
+    suffixes.discard("")
+    return GenerationSummary(generation_id, status, files, size, frozenset(suffixes), sealed_at)
 
 
 class FileVault:
@@ -1177,6 +1204,55 @@ class FileVault:
                     out.append(self._staging_generation(source_id, path))
         return sorted(out, key=lambda g: g.generation_id)
 
+    def generation_summaries(
+        self, source_id: str
+    ) -> tuple[GenerationSummary | None, list[GenerationSummary]]:
+        """``(the current generation's summary, every generation's)``, in the order of
+        :meth:`generations` and with the same statuses, holding one manifest at a time.
+
+        :meth:`generations` keeps every file of every generation (an ``Artifact`` each) until its
+        caller lets go: the catalogue at the end of each ingest did that for the whole vault, 0.9 GB
+        in job units capped at 1 GB, throttled for hours with the ingest lock held (2026-11-26). The
+        current one is ``None`` where :meth:`current` gives ``None`` or raises :class:`VaultError` (no
+        pointer, or one that names no sealed generation); as there, the pointer is followed on the
+        share, so one written in another case than its folder still names it."""
+        out: list[GenerationSummary] = []
+        src = self.source_dir(source_id)
+        sealed: set[str] = set()
+        if src.is_dir():
+            for path in sorted(src.iterdir()):
+                if (path / MANIFEST_NAME).is_file():
+                    sealed.add(path.name)
+                    out.append(self._sealed_summary(path))
+        stg_src = self._root / STAGING_DIR / self.domain_of(source_id) / source_id
+        if stg_src.is_dir():
+            for path in sorted(stg_src.iterdir()):
+                if path.is_dir() and not (src / path.name).exists():
+                    entries = _read_staging(path).values()
+                    out.append(_summary(path.name, GenerationStatus.STAGING, entries, None))
+        out.sort(key=lambda g: g.generation_id)
+        pointer = self._read_current(source_id)
+        if pointer is None:
+            return None, out
+        if pointer in sealed:
+            return next(g for g in out if g.generation_id == pointer), out
+        try:
+            lib = self.library_path(source_id, pointer)
+        except VaultError:
+            return None, out
+        if not (lib / MANIFEST_NAME).exists():
+            return None, out
+        return replace(self._sealed_summary(lib), generation_id=pointer), out
+
+    def _sealed_summary(self, lib: Path) -> GenerationSummary:
+        try:
+            manifest = self._verified_manifest(lib, fresh=False, keep=False)
+        except SignatureError:  # as _generation: a manifest that does not verify is DEGRADED, no files
+            return GenerationSummary(lib.name, GenerationStatus.DEGRADED, 0, 0, frozenset(), None)
+        degraded = (lib / DEGRADED_NAME).exists()
+        status = GenerationStatus.DEGRADED if degraded else GenerationStatus.SEALED
+        return _summary(lib.name, status, manifest.data, manifest.sealed_at)
+
     def manifest(self, source_id: str, generation_id: str, *, fresh: bool = False) -> Manifest:
         """The sealed manifest, after checking its signature. Raises :class:`SignatureError`.
 
@@ -1198,7 +1274,9 @@ class FileVault:
             return Verdict(VerdictStatus.UNREADABLE, str(exc))
         return Verdict(VerdictStatus.OK)
 
-    def _verified_manifest(self, lib: Path, *, fresh: bool) -> Manifest:
+    def _verified_manifest(self, lib: Path, *, fresh: bool, keep: bool = True) -> Manifest:
+        """``keep=False``: a manifest read for one pass over the whole vault is not put in the cache
+        (it would push out what the readers use, and hold up to the cache's size for nothing)."""
         subject = f"{lib.parent.name}/{lib.name}"
         mpath, spath = lib / MANIFEST_NAME, lib / SIGNATURE_NAME
         try:
@@ -1222,6 +1300,8 @@ class FileVault:
             manifest = Manifest.from_bytes(data)
         except ManifestError as exc:
             raise SignatureError(f"{subject}: {exc}") from exc
+        if not keep:
+            return manifest
         stamp = (mst.st_mtime_ns, len(data), sst.st_mtime_ns, len(sig))
         with self._manifests_lock:
             self._manifests[mpath] = (stamp, manifest)

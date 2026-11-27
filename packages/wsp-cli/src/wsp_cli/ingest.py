@@ -302,8 +302,14 @@ class Ingestor:
         hash_workers: int = 4,
         max_seconds: float | None = None,
         alert: Callable[[str, str], None] | None = None,
+        defer_docs: bool = False,
     ) -> None:
         self.vault = vault
+        # README/CATALOG: written at the end of a run that changed the vault, or (defer_docs) left to
+        # the caller, who sees docs_due and writes them once the ingest lock is released
+        # (wsp_cli.ops.cmd_ingest): the pass reads every manifest of the vault.
+        self.defer_docs = defer_docs
+        self.docs_due = False
         self.specs = {s.id: s for s in specs}
         self.fetcher = fetcher
         self.out = out
@@ -549,8 +555,15 @@ class Ingestor:
                         changed |= self._ingest(vp)
                         info.update(status=vp.status.value, files=len(vp.files), bytes=vp.bytes)
         if not dry_run and changed:
-            write_library_docs(self.vault, list(self.specs.values()))
+            self._library_docs()
         return report
+
+    def _library_docs(self) -> None:
+        if self.defer_docs:
+            self.docs_due = True
+            return
+        with diag.phase("library-docs"):
+            write_library_docs(self.vault, list(self.specs.values()))
 
     def _promoted_before(
         self, sid: str, gid: str, seen: dict[str, set[str]], unread: dict[str, OSError]
@@ -885,7 +898,7 @@ class Ingestor:
             return vp
         vp.status = VersionStatus.INGESTED
         vp.promoted = self._maybe_promote(gen)
-        write_library_docs(self.vault, list(self.specs.values()))
+        self._library_docs()
         return vp
 
 

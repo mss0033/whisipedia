@@ -65,7 +65,7 @@ the download lanes (`whisipedia-background-fetch.slice`) and one heavy job at a 
 share, and the shares fit under the slice's MemoryHigh, so one job cannot throttle the others.
 
 * Ad-hoc jobs: `tools/wsp-bg NAME [MEMORY_MAX] -- COMMAND...` (heavy lock, default 4G) or
-  `tools/wsp-bg --fetch NAME -- COMMAND...` (downloads, default 1G). It refuses a MEMORY_MAX at or
+  `tools/wsp-bg --fetch NAME -- COMMAND...` (downloads, default 1536M). It refuses a MEMORY_MAX at or
   above the slice's MemoryHigh. SIGTERM (`systemctl --user stop whisipedia-job-NAME`) reaches the job.
 * Collection lanes: `tools/lanes/lane-run.sh` (see the document-collections runbook, "Exit codes").
 * A rebuild that needs more than 4G: stop the lanes, then

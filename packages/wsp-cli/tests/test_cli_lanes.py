@@ -682,7 +682,7 @@ def test_the_refresh_timer_starts_one_capped_background_job(tmp_path: Path) -> N
     }
     subprocess.run([str(REFRESH)], env=env, check=True, timeout=30)
     assert (tmp_path / "started").read_text().splitlines() == [
-        f"--fetch collections-refresh 1G -- {REFRESH} --run crs-reports nist-csrc"
+        f"--fetch collections-refresh -- {REFRESH} --run crs-reports nist-csrc"
     ]
     state.write_text("active\n")  # last week's refresh still runs: left to it, not a failure
     subprocess.run([str(REFRESH)], env=env, check=True, timeout=30)
@@ -697,7 +697,7 @@ def test_the_refresh_timer_starts_one_capped_background_job(tmp_path: Path) -> N
     del env["WSP_REFRESH_SOURCES"]
     subprocess.run([str(REFRESH)], env=env, check=True, timeout=30)
     assert (tmp_path / "started").read_text().splitlines() == [
-        f"--fetch collections-refresh 1G -- {REFRESH} --run " + DEFAULT_REFRESH
+        f"--fetch collections-refresh -- {REFRESH} --run " + DEFAULT_REFRESH
     ]
     assert "OnCalendar=Sun" in (units / "whisipedia-refresh.timer").read_text()
 

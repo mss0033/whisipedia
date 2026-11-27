@@ -10,7 +10,7 @@ import os
 import sys
 import time
 from collections import Counter
-from collections.abc import Generator, Mapping, Sequence
+from collections.abc import Callable, Generator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -23,6 +23,7 @@ from wsp_cli.doctor import render as render_doctor
 from wsp_cli.indexer import Indexer, SourceReport
 from wsp_cli.ingest import Ingestor, VersionStatus, config_alert, render
 from wsp_cli.locks import (
+    DOCS,
     DRILL,
     EXIT_BUSY,
     HEAVY,
@@ -35,6 +36,7 @@ from wsp_cli.locks import (
 )
 from wsp_cli.service import ServiceManager, unit_dir
 from wsp_cli.wiring import drill_once, parity_targets, repair_ladder, scrubber, storage_probes
+from wsp_core import diag
 from wsp_core.model import GenerationStatus, SourceSpec
 from wsp_core.partitions import PartitionError, check_partition, partition_generation_id, partition_of
 from wsp_core.ports import Fetcher
@@ -46,8 +48,9 @@ from wsp_orchestrator.pipeline import IllegalTransitionError
 from wsp_orchestrator.settings import OrchestratorSettings
 from wsp_orchestrator.store import ConcurrentUpdateError, StateStore
 from wsp_orchestrator.versions import version_key
+from wsp_vault.docs import write_library_docs
 from wsp_vault.drill import DrillKind
-from wsp_vault.vault import FileVault
+from wsp_vault.vault import FileVault, VaultError
 
 # `wsp ingest` exit codes (docs/runbooks/document-collections.md, "Exit codes"): 0 every version
 # (with --version: that version) is ingested or already sealed; 1 a version failed; 2 usage;
@@ -106,10 +109,54 @@ def cmd_ingest(args: argparse.Namespace, out: TextIO) -> int:
     try:
         wait: float | None = getattr(args, "wait", None) or None  # callers building their own args omit it
         priority = bool(getattr(args, "priority", False))
+        after: list[Callable[[], None]] = []
         with exclusive(_lock_dir(cfg), "ingest", wait=wait, queue=wait is not None, priority=priority):
-            return _ingest(args, out, lay, cfg, specs)
+            code = _ingest(args, out, lay, cfg, specs, after=after)
     except LockHeldError as exc:
         return _busy(exc)
+    for step in after:  # the ingest lock is released: the next ingest runs while this one writes its pages
+        step()
+    return code
+
+
+DOCS_DIRTY = "docs.dirty"  # in the lock directory: the vault changed since README/CATALOG were written
+DOCS_WAIT = 60.0  # seconds for the pages' lock: its holder writes them again for whoever left the flag
+DOCS_PASSES = 2  # a writer goes over the vault again once for changes that came during its pass
+
+
+def _library_docs(cfg: Mapping[str, Any], vault: FileVault, specs: Sequence[SourceSpec]) -> None:
+    """README/CATALOG, after an ingest has released the ingest lock, one writer at a time (``DOCS``).
+
+    An ingest that changed the vault leaves :data:`DOCS_DIRTY` while it still holds the ingest lock.
+    The writer removes the flag, then reads the vault, and before it lets go of ``DOCS`` looks for the
+    flag again (a seal that came during its pass): so whoever finds the lock held can leave, the holder
+    covers it. The wait is for the instant between a holder's last look and its release.
+
+    Nothing here fails the ingest, which is sealed and promoted by now: the pass runs beside other
+    ingests' renames on the share, and its errors (the share, a staging record half another run's)
+    used to be excluded by the ingest lock. The flag stays for the next ingest, changed or not."""
+    dirty = _lock_dir(cfg) / DOCS_DIRTY
+    if not dirty.exists():
+        return
+    try:
+        with exclusive(_lock_dir(cfg), DOCS, wait=DOCS_WAIT, poll=1.0):
+            for _ in range(DOCS_PASSES):
+                if not dirty.exists():
+                    break
+                dirty.unlink(missing_ok=True)
+                try:
+                    with diag.phase("library-docs"):
+                        write_library_docs(vault, specs)
+                except (OSError, VaultError, ValueError) as exc:
+                    dirty.touch()
+                    print(
+                        f"note: README/CATALOG not rewritten ({type(exc).__name__}: {exc}); "
+                        "the next ingest writes them",
+                        file=sys.stderr,
+                    )
+                    break
+    except LockHeldError:
+        pass  # another ingest is writing them, and will see the flag
 
 
 def _ingest(
@@ -118,7 +165,10 @@ def _ingest(
     lay: bootstrap.Layout,
     cfg: dict[str, Any],
     specs: tuple[SourceSpec, ...],
+    *,
+    after: list[Callable[[], None]] | None = None,
 ) -> int:
+    """``after`` takes what is left to do once the caller has released the ingest lock."""
     dry: bool = args.dry_run
     version = _ingest_version(args, specs)
     if isinstance(version, int):
@@ -136,6 +186,7 @@ def _ingest(
         # An arXiv chunk given up on after its PDF was fetched again three times: an alert, not
         # only a FAILED line in a job's log. A dry run changes nothing, so it raises nothing.
         alert=None if dry else config_alert(cfg),
+        defer_docs=after is not None,
     )
     try:
         if args.allow_mirror:
@@ -152,6 +203,11 @@ def _ingest(
         close = getattr(fetcher, "close", None)
         if callable(close):
             close()
+        if after is not None:
+            if ing.docs_due:  # flagged with the ingest lock held; written once it is released
+                _lock_dir(cfg).mkdir(parents=True, exist_ok=True)
+                (_lock_dir(cfg) / DOCS_DIRTY).touch()
+            after.append(lambda: _library_docs(cfg, vault, specs))  # also what an earlier run left
     if args.json:
         out.write(json.dumps(report.to_json(), indent=2) + "\n")
     else:

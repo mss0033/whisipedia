@@ -2,6 +2,11 @@
 
 Everything here must be readable decades from now with no Whisipedia software: plain UTF-8 text,
 HTML 3.2 with no scripts, styles or external resources, and RFC 4180 CSV.
+
+Memory: a generation is read as its counts (:meth:`FileVault.generation_summaries`), one manifest at a
+time and none kept. The first version kept every file of every generation of every source until the
+last page was written; that grew with the library to 0.9 GB at the end of each ingest, in job units
+capped at 1 GB (2026-11-26; ``tests/legacy_docs.py`` keeps it as the reference for the output).
 """
 
 from __future__ import annotations
@@ -12,11 +17,11 @@ import io
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 
-from wsp_core.model import Generation, GenerationStatus, SourceSpec, SourceStatus
+from wsp_core.model import GenerationStatus, SourceSpec, SourceStatus
 from wsp_vault.atomic import atomic_write_bytes
-from wsp_vault.vault import FileVault, VaultError
+from wsp_vault.vault import FileVault, GenerationSummary
 
 README_NAME = "README.txt"
 CATALOG_HTML = "CATALOG.html"
@@ -65,8 +70,8 @@ class CatalogRow:
     spec: SourceSpec | None
     source_id: str
     domain: str
-    current: Generation | None
-    generations: tuple[Generation, ...]
+    current: GenerationSummary | None
+    generations: tuple[GenerationSummary, ...]
 
     @property
     def state(self) -> str:
@@ -78,7 +83,7 @@ class CatalogRow:
 
     @property
     def current_bytes(self) -> int:
-        return sum(a.size for a in self.current.artifacts) if self.current else 0
+        return self.current.size if self.current else 0
 
     def values(self) -> tuple[str, ...]:
         s = self.spec
@@ -104,12 +109,10 @@ def catalog_rows(vault: FileVault, specs: Sequence[SourceSpec]) -> list[CatalogR
     by_id = {s.id: s for s in specs if s.status is not SourceStatus.EXCLUDED}
     rows: list[CatalogRow] = []
     for source_id in sorted(set(by_id) | set(vault.sources())):
-        try:
-            current = vault.current(source_id)
-        except VaultError:
-            current = None
-        gens = tuple(vault.generations(source_id))
-        rows.append(CatalogRow(by_id.get(source_id), source_id, vault.domain_of(source_id), current, gens))
+        current, gens = vault.generation_summaries(source_id)
+        rows.append(
+            CatalogRow(by_id.get(source_id), source_id, vault.domain_of(source_id), current, tuple(gens))
+        )
     return rows
 
 
@@ -216,11 +219,10 @@ def render_source_readme(row: CatalogRow, generated: datetime) -> str:
     lines += [f"Current generation: {row.current.generation_id if row.current else 'none'} ({row.state})", ""]
     lines.append("Generations (dated folders, read-only once sealed):")
     for g in row.generations:
-        size = human_size(sum(a.size for a in g.artifacts))
-        lines.append(f"  {g.generation_id:<16} {g.status!s:<9} {len(g.artifacts):>6} files  {size}")
+        lines.append(f"  {g.generation_id:<16} {g.status!s:<9} {g.files:>6} files  {human_size(g.size)}")
     if not row.generations:
         lines.append("  (none yet)")
-    suffixes = sorted({_suffix(a.relpath) for g in row.generations for a in g.artifacts} - {""})
+    suffixes = sorted({sfx for g in row.generations for sfx in g.suffixes})
     lines += ["", "How to open these files:"]
     lines += [f"  {sfx:<9} {TOOLS.get(sfx, 'see the publisher documentation')}" for sfx in suffixes]
     if not suffixes:
@@ -235,10 +237,6 @@ def render_source_readme(row: CatalogRow, generated: datetime) -> str:
         "",
     ]
     return "\n".join(lines)
-
-
-def _suffix(relpath: PurePosixPath) -> str:
-    return relpath.suffix.lower()
 
 
 def write_library_docs(

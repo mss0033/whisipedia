@@ -152,7 +152,7 @@ was done. `whisipedia-refresh.timer` (Sundays 13:00, installed by `wsp service i
 `tools/lanes/refresh.sh`, which runs the lane `refresh` over `WSP_REFRESH_SOURCES` (the service's
 default `crs-reports nist-csrc usmc-mcpel itu-recommendations etsi-deliverables`;
 `~/.config/whisipedia/refresh.env` may set another list) as the
-background job `whisipedia-job-collections-refresh` (`tools/wsp-bg --fetch`, 1G, two rounds). Each
+background job `whisipedia-job-collections-refresh` (`tools/wsp-bg --fetch`, its default size, two rounds). Each
 run reopens the items the last refresh finished, on today's cycle; one it left undone resumes on its
 cycle. A refresh still running when the timer fires is left alone. It also takes the sources (by partition, one lane `refresh-<source>`
 each) whose documents failed for good over 30 days ago (`wsp collections given-up`; a fetch that tries them again records it, so a refresh that never

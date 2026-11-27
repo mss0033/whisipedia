@@ -13,7 +13,8 @@ Lock names shared by every process (CLI, orchestrator, timer, ``tools/wsp-bg``):
   nightly index build (which exits busy at once) and every refine waiting that long (2026-10-13);
 * ``INGEST`` — the one writer of vault staging and promotion from ``_incoming``;
 * ``SCRUB`` — the one scrub (and repair ladder) over the scrub state DB;
-* ``DRILL`` — one chaos drill at a time.
+* ``DRILL`` — one chaos drill at a time;
+* ``DOCS`` — one writer of the vault's README/CATALOG pages, taken after ``INGEST`` is released.
 
 A job that needs both takes ``HEAVY`` first, then ``INDEX`` (one global order, no deadlock). The
 orchestrator's heavy steps take them *inside* their child unit (``wsp_cli.wiring``), so a child that
@@ -41,6 +42,12 @@ INGEST = "ingest"
 PROFILE = "profile"  # one content profile at a time (hours long, paced: never under HEAVY)
 SCRUB = "scrub"  # the one scrub/repair writer of the scrub state DB (orchestrator slices, wsp scrub)
 DRILL = "drill"  # one chaos drill at a time (orchestrator, wsp drill)
+# One writer of the vault's README/CATALOG pages (wsp_vault.docs). `wsp ingest` writes them after it
+# has released INGEST (never take INGEST while holding this): the pass reads every manifest on the NAS,
+# minutes during which every other ingest waited (2026-11-26). An ingest that changed the vault leaves
+# <lock dir>/docs.dirty; the writer takes the flag away before it reads the vault and looks for it
+# again before it lets go (wsp_cli.ops._library_docs), so no change is left out of the pages.
+DOCS = "docs"
 
 
 class LockHeldError(ResourceBusyError):

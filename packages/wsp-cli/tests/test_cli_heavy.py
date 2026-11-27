@@ -441,7 +441,9 @@ def test_wsp_bg_holds_the_heavy_lock(tmp_path: Path) -> None:
 def test_wsp_bg_fetch_jobs_have_their_own_sub_budget(tmp_path: Path) -> None:
     argv = _wsp_bg(tmp_path, "--fetch", "lane-cia", "--", "tools/lanes/lane-run.sh", "lane-cia", "-", "x")
     assert "--slice=whisipedia-background-fetch.slice" in argv
-    assert "MemoryMax=1G" in argv
+    # 1G (MemoryHigh 768M) until 2026-11-26: the lanes' ingests peaked at 780-926 MB, throttled for hours.
+    assert "MemoryMax=1536M" in argv
+    assert "MemoryHigh=1152M" in argv
     assert "/bin/sh" not in argv, "a download job never takes the heavy lock"
 
 
