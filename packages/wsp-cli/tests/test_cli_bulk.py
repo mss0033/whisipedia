@@ -214,7 +214,11 @@ def test_a_listing_dated_partition_sealed_within_its_cadence_is_not_fetched_agai
         return stub
 
     sealed(3, "p0002")  # another partition sealed lately says nothing about this one
-    sealed(40)  # past a month: fetched again
+    # Past a month: fetched again. Not on the very day the listing's own version names (the fixture's
+    # "2026-10-18"): that generation would be the release itself, "already sealed" (the test failed
+    # on 2026-11-27 UTC, forty days after it, and on no later day).
+    past = 40 + (str(today - timedelta(days=40)) == "2026-10-18")
+    sealed(past)
     monkeypatch.setattr(bootstrap, "load_adapters", returning({"big": ListingDated()}))
     assert run(partition="p0001")[0] == bulk.EXIT_OK
     assert fetcher.downloaded == ["a.tar.gz"]
