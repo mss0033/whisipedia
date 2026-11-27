@@ -78,7 +78,10 @@ DEFAULT_SKIP_PATHS: tuple[str, ...] = (
     r"(?:[^/]+\.)?disqus\.com/.*",
     r"federation\.eams\.army\.mil/.*",
     r"www\.instagram\.com/.*",
-    r"open\.spotify\.com/embed/.*",
+    # A show's, an episode's or a track's player: only these three are left out. Every other
+    # embed stays a document: "embed/playlist/" lists the playlist's tracks (226 words of a
+    # site's own playlist in trueprepper), which is text.
+    r"open\.spotify\.com/embed/(?:show|episode|track)/.*",
     r"trinket\.io/embed/.*",  # "This Trinket is no longer available"
     r"[^/]+\.cloudflarestream\.com/[^/]+/iframe.*",
     r"iframe\.videodelivery\.net/.*",
@@ -88,14 +91,23 @@ DEFAULT_SKIP_PATHS: tuple[str, ...] = (
     # path); as full matches they name no document of today's Refinery that the rule did not name.
     r"[a-z0-9.-]+\.[a-z]{2,}/cdn-cgi/.*",  # Cloudflare's challenge and e-mail-protection pages
     r"[^?]+/oembed\?.*",  # an oEmbed answer (it has a query); a page about oEmbed has none
-    # Print copies of pages held beside them: gotquestions' 10,365 (of 21,482 documents; the copy
-    # was hit 1 and the article hit 2), armypubs' 17,383 (each has its Details.aspx twin).
-    r"printer\.gotquestions\.net/.*",
-    r"armypubs\.army\.mil/ProductMaps/PubForm/Details_Printer\.aspx\?.*",
+    # Print copies of articles held beside them: gotquestions' 10,362 (of 21,482 documents; the copy
+    # was hit 1 and the article hit 2). Everything on that host is left out but the three ids
+    # below: in the 2026-07 archive they are not copies and stay documents (verification of 2026-11-14,
+    # every print page compared with every article): 71530 has no article beside it, and 228 and
+    # 1779 keep short answers their article (now a list of links) no longer has. A new archive
+    # wants that comparison again.
+    # NOT here: armypubs' "Details_Printer.aspx" (17,383). Each has its "Details.aspx", but that
+    # page's text stops at "View More Details +", and the print page alone holds what a
+    # publication superseded, its distribution restriction, its PIN and its list of changes.
+    r"printer\.gotquestions\.net/(?!GeneratePF\?articleId=(?:228|1779|71530)$).*",
     # A site's own listings: tag archives at its root (WordPress, Ghost: cheatography's 10,230), its
     # search results ("You searched for Malhar"), and a directory index sorted another way (Apache's
     # "?C=N;O=D": 37,312 of mutopia's pages; the index itself stays).
-    r"[a-z0-9.-]+\.[a-z]{2,}/tag/[^/]+/(?:page/\d+/)?",
+    # The Stacks Project keeps every result at "stacks.math.columbia.edu/tag/<tag>" (21,207
+    # documents): today's archive stores them without the final slash and they do not match, and
+    # the host is named here so that a crawl which stores them with one cannot lose them.
+    r"(?!(?:www\.)?stacks\.math\.columbia\.edu/)[a-z0-9.-]+\.[a-z]{2,}/tag/[^/]+/(?:page/\d+/)?",
     r"[a-z0-9.-]+\.[a-z]{2,}/(?:[a-z]{2}/)?(?:page/\d+/)?\?s=.*",  # at its root or a language's
     r"[^?]+/\?C=[NMSD];O=[AD]",
     # Not here, on purpose (review of plan B, P1): MediaWiki's "Category:", "Portal:", "File:",

@@ -155,6 +155,7 @@ def test_an_ifixit_user_profile_is_never_a_document() -> None:
         "federation.eams.army.mil/pool/sso/authenticate/l/15?f=c&m=GET&p=10275&r=f",
         "www.instagram.com/p/B-fYNaQhWVU/embed/captioned/?cr=1&v=14",
         "open.spotify.com/embed/show/0l3bSRlBcKInYYzIan2TI2?utm_source=generator",
+        "open.spotify.com/embed/episode/5Xy1?utm_source=generator",
         "trinket.io/embed/music/026277e656",
         "customer-eq7kiuol0tk9chox.cloudflarestream.com/1dceeb7d0cf1f9b93a10a3c/iframe?poster=x",
         "iframe.videodelivery.net/386fc45c6b24d4a7b28d4e964c9a074d?poster=https:/x",
@@ -162,9 +163,10 @@ def test_an_ifixit_user_profile_is_never_a_document() -> None:
         "js.driftt.com/core/chat?d=1&region=US",
         "www.cloudflare.com/cdn-cgi/l/email-protection",
         "womenshistory.si.edu/api/oembed?url=https:/x",
-        # print copies whose article is held beside them
+        # print copies whose article is held beside them, and the print host's error page
         "printer.gotquestions.net/GeneratePF?articleId=512",
-        "armypubs.army.mil/ProductMaps/PubForm/Details_Printer.aspx?PUB_ID=101413",
+        "printer.gotquestions.net/GeneratePF?articleId=2281",  # not one of the three kept below
+        "printer.gotquestions.net/?status=404",
         # a site's tag listings, its own search results, a directory index sorted another way
         "ragajunglism.org/tag/s-s5/page/3/",
         "milneopentextbooks.org/tag/academic-writing/",
@@ -186,6 +188,12 @@ def test_pages_the_trawl_found_are_not_documents(path: str) -> None:
         "A/users/12/x",
         "www.gotquestions.org/grace-of-God.html",
         "armypubs.army.mil/ProductMaps/PubForm/Details.aspx?PUB_ID=101413",
+        # the print page alone holds the superseded list, the restriction code and the changes
+        "armypubs.army.mil/ProductMaps/PubForm/Details_Printer.aspx?PUB_ID=101413",
+        # print pages that are no copy of an article held beside them (2026-07 archive)
+        "printer.gotquestions.net/GeneratePF?articleId=71530",
+        "printer.gotquestions.net/GeneratePF?articleId=228",
+        "printer.gotquestions.net/GeneratePF?articleId=1779",
         "armypubs.army.mil/Errors/404.aspx?aspxerrorpath=/ProductMaps/PubForm/Details_Printer.aspx",
         "www.mutopiaproject.org/ftp/SorF/O6/sorf-op6n02/",  # the directory index itself stays
         "ragajunglism.org/ragas/malhar/",
@@ -193,6 +201,9 @@ def test_pages_the_trawl_found_are_not_documents(path: str) -> None:
         "docs.example.org/reference/html/tag/div/",  # nor is "tag" the site's first segment here
         "example.org/search?s=x",
         "open.spotify.com/track/7GGgQvI5O",
+        "open.spotify.com/embed/playlist/6p7KnlLGb5UWnh4pOdXAt5?utm_source=oembed",  # lists its tracks
+        "stacks.math.columbia.edu/tag/0000",  # a result of the Stacks Project, as the archive stores it
+        "stacks.math.columbia.edu/tag/0000/",  # and as another crawl might
         "strawpoll.com/embed/polls/7rnzmxp1DyO",  # a poll's question and options: left a document
         "embed.reddit.com/r/selfhosted/comments/1bo9tdq/introducing_hoarder/",  # holds the post
         "example.org/notes-on-cdn-cgi/",
