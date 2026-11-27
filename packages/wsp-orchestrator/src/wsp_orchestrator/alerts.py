@@ -9,7 +9,7 @@ from enum import StrEnum
 from typing import Protocol, runtime_checkable
 
 from wsp_orchestrator.clock import Clock
-from wsp_orchestrator.store import StateStore
+from wsp_orchestrator.store import SEVERITY_RANK, StateStore
 
 log = logging.getLogger("wsp.orchestrator.alerts")
 
@@ -59,6 +59,31 @@ class Alerter:
         """Rewrite the text of an alert that is open (it describes something that moved on). Not
         delivered to the sinks and not a new alert: the date it was raised stays."""
         return self.store.refresh_alert(alert.key, alert.message, alert.data)
+
+    def restate(self, alert: Alert, *, lower: bool = False) -> bool:
+        """An open alert raised again by the one who owns its key (a lane, for its item): it takes the
+        report made now, if that is as severe as the alert or more (:meth:`StateStore.restate_alert`);
+        more severe, it is delivered to the sinks again and dated now. ``lower``: also a less severe
+        report, from a raiser that knows the worse cause is over. True if the alert changed.
+
+        2026-11-26: ``lane:lane-tcp:a`` still read critical "ingest failed: [Errno 112] Host is down"
+        eight days after the NAS outage, while the lane had the item ingesting in slices for days: a
+        raise on an open key did nothing."""
+        before = self.store.restate_alert(
+            alert.key, alert.severity.value, alert.message, alert.data, self.clock.now(), lower=lower
+        )
+        if before is None:
+            return False
+        if SEVERITY_RANK[alert.severity.value] > SEVERITY_RANK.get(before, 0):
+            log.warning(
+                "alert more severe", extra={"fields": {"alert": alert.key, "severity": alert.severity.value}}
+            )
+            for sink in self.sinks:
+                try:
+                    sink.deliver(alert)
+                except Exception:
+                    log.exception("alert sink failed", extra={"fields": {"alert": alert.key}})
+        return True
 
     def resolve(self, key: str) -> bool:
         return self.store.resolve_alert(key, self.clock.now())

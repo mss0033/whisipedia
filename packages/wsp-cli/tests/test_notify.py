@@ -94,3 +94,47 @@ def test_the_open_total_is_split_by_kind_when_there_are_many() -> None:
     summary, _ = digest_lines(rows, NOW)
     assert summary == "No new alerts in the last day; 10 open in all (6 job-dead, 2 lane, 1 trawl, …)."
     assert digest_lines(rows[:4], NOW)[0] == "No new alerts in the last day; 4 open in all."  # one kind
+
+
+def test_a_script_raising_an_open_alert_again_restates_it(tmp_path: Path, monkeypatch: Any) -> None:
+    """``wsp alerts raise`` on an open key was a no-op: a lane's alert kept the text of its first
+    failure (critical "Host is down", 2026-11-18) whatever the lane reported later."""
+    import argparse
+    import io
+
+    from wsp_cli import bootstrap, notify
+    from wsp_orchestrator.store import StateStore
+
+    db = tmp_path / "state" / "orchestrator.sqlite3"
+    db.parent.mkdir()
+    StateStore(db, check_local=False).close()
+    cfg: dict[str, Any] = {"orchestrator": {"state_db": str(db)}, "notify": {"desktop": False}}
+
+    def returning(value: object) -> Any:
+        def stub(*args: object, **kwargs: object) -> object:
+            return value
+
+        return stub
+
+    monkeypatch.setattr(bootstrap, "layout", returning(None))
+    monkeypatch.setattr(bootstrap, "load", returning(cfg))
+    monkeypatch.setattr(notify, "alert_sinks", returning([]))
+
+    def raise_(severity: str, message: str, *, replace: bool = False) -> str:
+        out = io.StringIO()
+        args = argparse.Namespace(
+            config_dir=None, key="lane:lane-tcp:a", severity=severity, message=message, replace=replace
+        )
+        assert notify.cmd_alerts_raise(args, out) == 0
+        return out.getvalue().removeprefix("lane:lane-tcp:a: ")
+
+    going = "ingest not finished after 48 one-hour slices"
+    assert raise_("critical", "ingest failed: Host is down") == "raised\n"
+    assert raise_("critical", "ingest failed: VaultError") == "already open, restated\n"
+    assert raise_("warning", going) == "already open\n", "less severe: the critical stands"
+    assert raise_("warning", going, replace=True) == "already open, restated\n"
+    assert raise_("warning", going, replace=True) == "already open\n"
+    store = StateStore(db, check_local=False)
+    [row] = store.query("SELECT severity, message FROM alerts WHERE resolved_at IS NULL")
+    store.close()
+    assert (row["severity"], row["message"]) == ("warning", going)

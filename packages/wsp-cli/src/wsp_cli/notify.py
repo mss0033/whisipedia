@@ -242,7 +242,9 @@ def _alerter(cfg: Mapping[str, Any]) -> Any:
 
 
 def cmd_alerts_raise(args: argparse.Namespace, out: TextIO) -> int:
-    """``wsp alerts raise``: open an alert from a script (the collection lanes). Open already: no-op."""
+    """``wsp alerts raise``: open an alert from a script (the collection lanes). Open already: it
+    takes the report given now if that is as severe or more (:meth:`Alerter.restate`); ``--replace``:
+    also if it is less severe (the script knows the worse cause is over)."""
     cfg = bootstrap.load(bootstrap.layout(args.config_dir))
     pair = _alerter(cfg)
     if pair is None:
@@ -254,10 +256,13 @@ def cmd_alerts_raise(args: argparse.Namespace, out: TextIO) -> int:
         for sink in alerter.sinks:
             if isinstance(sink, WindowsToastSink):
                 sink._background = False  # pyright: ignore[reportPrivateUsage]
-        raised = alerter.raise_(Alert(args.key, Severity(args.severity), args.message))
+        alert = Alert(args.key, Severity(args.severity), args.message)
+        raised = alerter.raise_(alert)
+        restated = not raised and alerter.restate(alert, lower=bool(getattr(args, "replace", False)))
     finally:
         store.close()
-    out.write(f"{args.key}: {'raised' if raised else 'already open'}\n")
+    said = "raised" if raised else "already open, restated" if restated else "already open"
+    out.write(f"{args.key}: {said}\n")
     return 0
 
 

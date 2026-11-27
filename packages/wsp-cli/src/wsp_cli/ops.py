@@ -459,7 +459,7 @@ def _shared_phases_skipped(cfg: Mapping[str, Any], root: Path, failed: Sequence[
         f"{', '.join(failed)} keep failing in `wsp index build`"
     )
     out.write(f"ALERT: {message}\n")
-    # An alert already open keeps its first text (the store does not rewrite an open alert, and
+    # An alert already open keeps its first text (_alert only opens: it does not restate one, and
     # resolving to raise it again would notify every night); the count of days is in this run's
     # output and in the counter file.
     _alert(cfg, SHARED_SKIPPED_ALERT, message)

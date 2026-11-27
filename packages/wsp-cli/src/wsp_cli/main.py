@@ -423,10 +423,20 @@ def build_parser(argv: Sequence[str] | None = None) -> argparse.ArgumentParser:
 
     al = add("alerts", _usage, "Alerts: what the library wants you to know.")
     al_sub = al.add_subparsers(dest="alerts_command", required=True, metavar="COMMAND")
-    s = add("raise", _alerts_raise, "Open an alert (scripts: the collection lanes).", al_sub)
+    s = add(
+        "raise",
+        _alerts_raise,
+        "Open an alert, or give an open one the report made now (scripts: the collection lanes).",
+        al_sub,
+    )
     s.add_argument("--key", required=True, help="stable identity, e.g. lane:lane-cia:b0002")
     s.add_argument("--severity", choices=["info", "warning", "critical"], default="warning")
     s.add_argument("--message", required=True)
+    s.add_argument(
+        "--replace",
+        action="store_true",
+        help="an open alert takes this report even if it is less severe (its worse cause is over)",
+    )
     s = add("resolve", _alerts_resolve, "Close an alert once its cause is gone.", al_sub)
     s.add_argument("--key", required=True)
     s = add(

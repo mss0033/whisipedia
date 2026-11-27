@@ -240,6 +240,9 @@ def _loads_obj(text: str | None) -> dict[str, Any] | None:
     return None if text is None else cast(dict[str, Any], json.loads(text))
 
 
+SEVERITY_RANK = {"info": 0, "warning": 1, "critical": 2}  # wsp_orchestrator.alerts.Severity, by weight
+
+
 class StateStore:
     """Thread-safe wrapper around one SQLite connection. All writes are short transactions."""
 
@@ -538,6 +541,49 @@ class StateStore:
                 (message, _dumps(data), key, message),
             )
             return cur.rowcount == 1
+
+    def restate_alert(
+        self,
+        key: str,
+        severity: str,
+        message: str,
+        data: Mapping[str, object],
+        now: datetime,
+        *,
+        lower: bool = False,
+    ) -> str | None:
+        """Give an open alert the report its raiser makes now. Returns the severity it had if the
+        alert changed, else ``None`` (resolved or unknown key, nothing new, or a less severe report
+        without ``lower``).
+
+        A report as severe as the alert replaces its text and data; ``raised_at`` stays. A more severe
+        one is news: ``raised_at`` becomes ``now`` (the digest's "new" and the monitor's criticals go
+        by it). A less severe one is ignored (a lane's summary warning after its critical ingest
+        failure must not hide it) unless ``lower``: the raiser says the worse cause is over. Only the
+        text and the severity are compared: the same report with other data changes nothing. Reads
+        first: the same report again costs no write transaction."""
+        same = self.query(
+            "SELECT 1 FROM alerts WHERE key=? AND resolved_at IS NULL AND message=? AND severity=?",
+            (key, message, severity),
+        )
+        if same:
+            return None
+        with self.tx() as c:
+            row = c.execute(
+                "SELECT severity, message FROM alerts WHERE key=? AND resolved_at IS NULL", (key,)
+            ).fetchone()
+            if row is None or (row["severity"], row["message"]) == (severity, message):
+                return None
+            before = str(row["severity"])
+            rank, was = SEVERITY_RANK.get(severity, 0), SEVERITY_RANK.get(before, 0)
+            if rank < was and not lower:
+                return None
+            c.execute(
+                "UPDATE alerts SET severity=?, message=?, data_json=?, raised_at=CASE WHEN ? THEN ? ELSE"
+                " raised_at END WHERE key=? AND resolved_at IS NULL",
+                (severity, message, _dumps(data), rank > was, ts(now), key),
+            )
+            return before
 
     def resolve_alert(self, key: str, now: datetime) -> bool:
         if not self.alert_is_open(key):

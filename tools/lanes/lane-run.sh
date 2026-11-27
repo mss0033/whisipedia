@@ -91,6 +91,12 @@ say() { echo "$(date -Is) $*" >> "$LOG"; }
 alert() {
   "$ALERT_CMD" alerts raise --key "lane:$NAME:$item" --severity "$1" --message "lane $NAME, $item: $2" >> "$LOG" 2>&1 || true
 }
+# alert_instead SEVERITY MESSAGE: as alert, and an open alert takes this report even when it is less
+# severe: what it said before is over. lane:lane-tcp:a read critical "ingest failed: Host is down" from
+# the NAS outage of 2026-11-18 for eight days, through 47 one-hour slices of the same ingest going well.
+alert_instead() {
+  "$ALERT_CMD" alerts raise --replace --key "lane:$NAME:$item" --severity "$1" --message "lane $NAME, $item: $2" >> "$LOG" 2>&1 || true
+}
 clear_alert() { "$ALERT_CMD" alerts resolve --key "lane:$NAME:$item" >> "$LOG" 2>&1 || true; }
 # A done item whose fetch left documents failed for good: one info alert per source (partition), the
 # digest shows it; its own kind, so clear_alert leaves it for the owner. A done item without any
@@ -194,7 +200,8 @@ ingest_cycle() {
     0 | 8) ;;
     3)
       if [ "$slices" -ge "$MAX_SLICES" ]; then
-        alert warning "ingest of cycle $cyc not finished after $slices one-hour slices; it goes on next run"
+        # The ingest runs: a failure it raised earlier (critical) is over.
+        alert_instead warning "ingest of cycle $cyc not finished after $slices one-hour slices; it goes on next run"
       else
         alert warning "ingest of cycle $cyc still waiting for another ingest after $tries tries"
       fi

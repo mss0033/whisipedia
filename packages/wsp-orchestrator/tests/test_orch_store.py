@@ -3,6 +3,7 @@
 import sqlite3
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any, cast
 
 from wsp_orchestrator.store import StateStore
 
@@ -77,4 +78,64 @@ def test_refresh_alert_touches_only_an_open_alert_with_another_text(tmp_path: Pa
     resolved = row("stuck:a/1")
     assert not store.refresh_alert("stuck:a/1", "later text", {}), "a resolved alert is history"
     assert row("stuck:a/1") == resolved
+    store.close()
+
+
+def test_an_open_alert_raised_again_takes_the_report_made_now(tmp_path: Path) -> None:
+    """Check-in 2026-11-26: ``lane:lane-tcp:a`` read critical "Host is down" for eight days after the
+    NAS outage of 11-18, through days of the same ingest going well: a raise on an open key did nothing."""
+    from wsp_orchestrator.alerts import Alert, Alerter, Severity
+
+    class At:
+        when = datetime(2026, 11, 18, 22, 56, tzinfo=UTC)
+
+        def now(self) -> datetime:
+            return self.when
+
+    class Sink:
+        def __init__(self) -> None:
+            self.seen: list[tuple[str, str]] = []
+
+        def deliver(self, alert: Alert) -> None:
+            self.seen.append((alert.severity.value, alert.message))
+
+    store = StateStore(tmp_path / "state.sqlite3", check_local=False)
+    sink, clock = Sink(), At()
+    alerter = Alerter(store, cast(Any, clock), [sink])
+    key = "lane:lane-tcp:a"
+
+    def row() -> tuple[str, str, str, object]:
+        [r] = store.query("SELECT * FROM alerts WHERE key=?", (key,))
+        return str(r["severity"]), str(r["message"]), str(r["raised_at"]), r["resolved_at"]
+
+    down = Alert(key, Severity.CRITICAL, "ingest failed (exit 1): [Errno 112] Host is down")
+    assert alerter.raise_(down)
+    raised_at = row()[2]
+    clock.when += timedelta(days=7)
+    assert not alerter.raise_(down)
+    assert not alerter.restate(down), "the same report: nothing changes"
+    # As severe: the text follows, the date stays, nobody is told again.
+    again = Alert(key, Severity.CRITICAL, "ingest failed (exit 1): VaultError: x.adopting")
+    assert alerter.restate(again)
+    assert row() == ("critical", again.message, raised_at, None)
+    # Less severe: a lane's summary warning after its critical failure does not hide it ...
+    slices = Alert(key, Severity.WARNING, "ingest not finished after 48 one-hour slices")
+    assert not alerter.restate(slices)
+    assert row()[:2] == ("critical", again.message)
+    # ... unless the raiser says the worse cause is over.
+    assert alerter.restate(slices, lower=True)
+    assert row() == ("warning", slices.message, raised_at, None)
+    assert sink.seen == [("critical", down.message)], "told once so far"
+    # More severe: news. Told again, and dated now (the digest's "new" goes by the date).
+    clock.when += timedelta(days=1)
+    assert alerter.restate(down)
+    assert sink.seen == [("critical", down.message)] * 2
+    assert row()[0] == "critical"
+    assert row()[2] > raised_at
+    # Not for an alert that is resolved, or was never raised: restating opens nothing.
+    assert alerter.resolve(key)
+    assert not alerter.restate(slices, lower=True)
+    assert row()[3] is not None
+    assert not alerter.restate(Alert("lane:lane-tcp:b", Severity.WARNING, "x"))
+    assert store.query("SELECT 1 FROM alerts WHERE key='lane:lane-tcp:b'") == []
     store.close()

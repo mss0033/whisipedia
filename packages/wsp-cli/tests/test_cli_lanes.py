@@ -563,7 +563,10 @@ def test_an_ingest_that_yields_its_slice_goes_on_and_is_not_counted_busy(lane: L
     lane.script(fetch=[0], ingest=[yielded] * 3)
     assert lane.run("rg-22", source="nara", LANE_MAX_SLICES="3") == 1  # a bound all the same
     assert "rg-22" not in lane.done()
-    assert any("not finished after 3" in a for a in lane.alerts())
+    (capped,) = [a for a in lane.alerts() if "not finished after 3" in a]
+    # The ingest runs: a critical "ingest failed" from an earlier run is over (lane-tcp:a, 2026-11-18..26).
+    assert capped.startswith("alerts raise --replace --key lane:")
+    assert "--severity warning" in capped
 
 
 def test_items_left_for_later_are_tried_again_in_a_later_round(lane: Lane) -> None:
