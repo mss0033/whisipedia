@@ -114,6 +114,10 @@ view, `src/pdf/`, when the reader asks for it: pdf.js 6.5.438 (`pdfjs-dist`, pin
   (`rangeFeed`), four at a time. `/v1/assets` sends whole files only: up to 32 MiB is read without
   asking, up to 256 MiB on the reader's word, never more.
 - **Links** out of a PDF go through the app's link resolution, never a bare web address.
+- **Find and outline.** Find (the toolbar button, or Ctrl+F while focus is in the view) drives pdf.js's
+  find controller: a match count, next/previous, marks drawn from the `--frame-mark` tokens. The first
+  search of a document reads every page's text. The outline button lists the file's bookmarks beside the
+  pages; a jump keeps the reader's zoom and focus.
 - **Printing** uses the original file in the browser's own viewer ("Open original / print").
 - The browser's viewer in a frame remains what the view offers when it cannot show a file.
 

@@ -312,6 +312,30 @@ describe('colours come from the palette', () => {
       for (const name of ['--frame-fg', '--frame-link', '--frame-broken', '--frame-accent'])
         expect(contrast(paper, at(name)), `${paletteName(q)} ${name}`).toBeGreaterThan(4.5);
     }
+    // Find's marks lie 35% see-through over the drawing, print and paper alike: the tinted print
+    // stays readable on the tinted paper (AAA for black print), each mark is told from bare paper,
+    // and the two differ from one another.
+    for (const q of allPalettes()) {
+      const at = (name: string) => colours(token(rules, q, stage(q), name))[0]!;
+      const paper = at('--frame-bg');
+      const under = (name: string, below: number[]) =>
+        at(name).map((c, i) => Math.round(c * 0.35 + below[i]! * 0.65)) as [number, number, number];
+      const ink = [0, 0, 0]; // print is drawn by the file; black is the common case
+      for (const name of ['--frame-mark', '--frame-mark-current']) {
+        const onPaper = under(name, paper);
+        expect(contrast(onPaper, under(name, ink)), `${paletteName(q)} ${name}`).toBeGreaterThan(7);
+        expect(contrast(onPaper, paper), `${paletteName(q)} ${name}`).toBeGreaterThan(1.12);
+      }
+      expect(
+        contrast(under('--frame-mark', paper), under('--frame-mark-current', paper)),
+        paletteName(q),
+      ).toBeGreaterThan(1.15);
+    }
+    expect(pdf).toMatch(
+      /\.highlight \{[^}]*color-mix\(in srgb, var\(--frame-mark\) 35%, transparent\)/,
+    );
+    // The current match does not rest on colour alone.
+    expect(pdf).toMatch(/\.highlight\.selected \{[^}]*outline: 2px solid var\(--frame-fg\)/);
     // And the sheet's layers use those, never the page's own link, focus or accent colours.
     const layers = pdf.slice(pdf.indexOf('.pdfViewer .textLayer {'));
     expect(layers.match(/var\(--(link|broken|accent|focus|page-fg)\)/g) ?? []).toEqual([]);

@@ -31,6 +31,17 @@
 }
 
 /* ------------------------------ toolbar ------------------------------ */
+.pdfv-head {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+}
+/* In a narrow or short window the wrapped toolbar would cover the page it is for: it scrolls away. */
+@media (max-width: 640px), (max-height: 480px) {
+  .pdfv-head {
+    position: static;
+  }
+}
 .pdfv-toolbar {
   display: flex;
   flex-wrap: wrap;
@@ -87,6 +98,113 @@
 .pdfv-toolbar :focus-visible {
   outline: 2px dotted var(--chrome-fg);
   outline-offset: 1px;
+}
+
+/* -------------------------------- find -------------------------------- */
+.pdfv-find {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+  padding: 4px 6px;
+  color: var(--chrome-fg);
+  background: var(--chrome-bg);
+  box-shadow: var(--bevel-out);
+  font-size: 0.8125rem;
+}
+.pdfv-find[hidden] {
+  display: none;
+}
+.pdfv-find-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.pdfv-find-input {
+  width: min(16em, 50vw);
+  font: inherit;
+  color: var(--field-fg);
+  background: var(--field-bg);
+  border: 0;
+  box-shadow: var(--bevel-in);
+  padding: 2px 4px;
+}
+.pdfv-find-count {
+  min-width: 9em;
+}
+.pdfv-find :focus-visible {
+  outline: 2px dotted var(--chrome-fg);
+  outline-offset: 1px;
+}
+
+/* ------------------------------- outline ------------------------------ */
+.pdfv-body {
+  display: flex;
+  align-items: stretch;
+}
+.pdfv-body > .pdfv-stage {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.pdfv-outline {
+  flex: 0 0 min(18rem, 40%);
+  height: 80vh;
+  min-height: 420px;
+  overflow: auto;
+  box-sizing: border-box;
+  padding: 4px 8px;
+  color: var(--page-fg);
+  background: var(--page-bg);
+  border: 2px inset var(--rule);
+  font-size: 0.8125rem;
+}
+.pdfv-outline[hidden] {
+  display: none;
+}
+.pdfv-outline-title {
+  margin: 2px 0 4px;
+  font: bold 0.8125rem var(--ui-font);
+}
+.pdfv-outline-list {
+  margin: 0;
+  padding: 0 0 0 1em;
+  list-style: none;
+}
+.pdfv-outline > .pdfv-outline-list {
+  padding: 0;
+}
+.pdfv-outline-item {
+  display: block;
+  width: 100%;
+  padding: 2px 0;
+  font: inherit;
+  text-align: start;
+  color: var(--link);
+  background: none;
+  border: 0;
+  cursor: pointer;
+  text-decoration: underline;
+}
+span.pdfv-outline-item {
+  color: var(--page-fg);
+  cursor: default;
+  text-decoration: none;
+}
+.pdfv-outline summary {
+  color: var(--page-muted);
+  cursor: pointer;
+  font-size: 0.75rem;
+}
+@media (max-width: 640px) {
+  .pdfv-body {
+    flex-direction: column;
+  }
+  .pdfv-outline {
+    flex-basis: auto;
+    height: auto;
+    min-height: 0;
+    max-height: 40vh;
+  }
 }
 
 /* ------------------------------- pages ------------------------------- */
@@ -212,6 +330,22 @@
 .pdfViewer .textLayer span[role="img"] {
   user-select: none;
   cursor: default;
+}
+/* Find's marks: a see-through block over each match; the match the reader is at is another colour
+   and ringed, so it does not depend on telling two colours apart. */
+.pdfViewer .textLayer .highlight {
+  margin: -1px;
+  padding: 1px;
+  background-color: color-mix(in srgb, var(--frame-mark) 35%, transparent);
+}
+.pdfViewer .textLayer .highlight.appended {
+  position: initial;
+}
+.pdfViewer .textLayer .highlight.selected {
+  background-color: color-mix(in srgb, var(--frame-mark-current) 35%, transparent);
+  outline: 2px solid var(--frame-fg);
+  /* Clear of the toolbar and find row that stay at the top of the window. */
+  scroll-margin-top: 8rem;
 }
 .pdfViewer .textLayer ::selection {
   color: transparent;

@@ -94,3 +94,41 @@ test('"/" jumps to the search box from anywhere on a page', async ({ page, nav }
   await page.keyboard.press('/');
   await expect(nav.main.getByRole('combobox', { name: 'WhizBang! the library:' })).toBeFocused();
 });
+
+test('inside the PDF view, +, - and Ctrl+F are the view’s; outside it they are the app’s', async ({
+  page,
+  nav,
+  target,
+}) => {
+  test.skip(target !== 'mock', 'a PDF fixture of the mock library');
+  await nav.open('wsp://openstax/pdf-harbours');
+  const show = nav.main.getByRole('button', { name: 'Show the original PDF document here' });
+  await show.focus();
+  await page.keyboard.press('Enter');
+  const view = nav.main.locator('.pdfv');
+  await expect(view).toHaveAttribute('data-state', 'ready', { timeout: 20_000 });
+  const textSize = () =>
+    page.locator('html').evaluate((el) => el.style.getPropertyValue('--font-scale'));
+  const zoom = view.getByRole('status', { name: 'Zoom' });
+  const before = { size: await textSize(), zoom: await zoom.textContent() };
+
+  await view.locator('.pdfv-scroll').focus();
+  await page.keyboard.press('+');
+  await expect(zoom).not.toHaveText(before.zoom!);
+  expect(await textSize()).toBe(before.size); // the app's text size did not move
+  await page.keyboard.press('0');
+  await expect(zoom).toHaveText(before.zoom!);
+  await page.keyboard.press('Control+f');
+  await expect(view.getByRole('searchbox')).toBeFocused();
+  await page.keyboard.press('Escape');
+
+  // The app's own shortcuts work from inside the view, and its text size keys still do theirs.
+  await view.locator('.pdfv-scroll').focus();
+  await page.keyboard.press('Control+]');
+  expect(await textSize()).not.toBe(before.size);
+  await page.keyboard.press('Control+0');
+  expect(await textSize()).toBe(before.size);
+  await expect(zoom).toHaveText(before.zoom!); // Ctrl+0 is the app's, not the PDF's fit
+  await page.keyboard.press('Control+l');
+  await expect(nav.location).toBeFocused();
+});

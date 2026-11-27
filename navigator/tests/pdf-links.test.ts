@@ -80,6 +80,9 @@ describe('links out of a PDF go through the app', () => {
     );
     const a = link('https://user:secret@example.org/private');
     expect(a.getAttribute('aria-label')).toBe('Not in library: https://example.org/private');
+    // Nowhere a reader sees (the tooltip, the status bar) shows the name and password.
+    expect(a.title).toBe('Not in library: https://example.org/private');
+    expect(a.dataset.missing).toBe('https://example.org/private');
     expect(displayUrl(`https://example.org/${'a'.repeat(500)}`)).toHaveLength(201);
     expect(displayUrl('not a url')).toBe('not a url');
   });

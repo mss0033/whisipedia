@@ -442,7 +442,13 @@ export async function openWith<Doc>(
     workerDead = true;
     fault(err);
   });
-  const pdfWorker = new lib.PDFWorker({ port: running.worker });
+  let pdfWorker: { destroy(): void };
+  try {
+    pdfWorker = new lib.PDFWorker({ port: running.worker });
+  } catch (err) {
+    running.worker.terminate(); // never a worker left running with nothing holding it
+    throw classify(err);
+  }
   let task: ReturnType<PdfLib<Doc>['getDocument']> | null = null;
   let feed: RangeFeed | null = null;
   let closed: Promise<void> | null = null;

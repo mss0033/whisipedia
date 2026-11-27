@@ -103,6 +103,10 @@
   --frame-link: #0000ee;
   --frame-broken: #a00000;
   --frame-accent: #000080;
+  /* What Find marks on a sheet: every match, and the one the reader is at (laid over the drawing
+     a third see-through, so the printed words show; the current one also gets a ring). */
+  --frame-mark: #ffd400;
+  --frame-mark-current: #ff7a00;
   color-scheme: light;
 }
 

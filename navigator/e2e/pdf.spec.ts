@@ -587,6 +587,21 @@ test.describe('files that do not open', () => {
     });
   });
 
+  test('a file that never finishes opening can be stopped', async ({ page, nav }) => {
+    // The library accepts the request and then says nothing, as for a file that hangs the parser.
+    await page.route('**/v1/files/**', () => new Promise(() => undefined));
+    await openOriginal(nav, HARBOURS);
+    const status = view(nav).locator('.pdfv-status');
+    await expect(status).toContainText('Opening the PDF…');
+    await expect(status.getByRole('link', { name: 'Download it' })).toBeVisible();
+    await status.getByRole('button', { name: 'Stop' }).click();
+    await expect(view(nav).locator('.pdfv-error')).toHaveAttribute('data-kind', 'network');
+    expect(page.workers()).toHaveLength(0);
+    await page.unroute('**/v1/files/**');
+    await view(nav).getByRole('button', { name: 'Try again' }).click();
+    await ready(nav);
+  });
+
   test.describe('when the library is busy', () => {
     test.use({ allowConsole: [/status of 503/] });
 
@@ -663,6 +678,227 @@ test.describe('a PDF an archived page links to', () => {
   });
 });
 
+test.describe('find in a PDF', () => {
+  const findBox = (nav: Navigator) => view(nav).getByRole('searchbox', { name: /^Find in / });
+  const count = (nav: Navigator) => view(nav).locator('.pdfv-find-count');
+
+  test('by keyboard alone: counts the matches, marks them, and steps through them', async ({
+    page,
+    nav,
+  }) => {
+    await openOriginal(nav, HARBOURS);
+    await ready(nav);
+    const find = toolbar(nav).getByRole('button', { name: 'Find' });
+    await expect(view(nav).getByRole('search')).toBeHidden();
+    // Along the toolbar with the arrow keys to Find, and Enter.
+    await toolbar(nav).getByRole('button', { name: 'Rotate the pages a quarter turn' }).focus();
+    await page.keyboard.press('ArrowRight');
+    await expect(find).toBeFocused();
+    await page.keyboard.press('Enter');
+    await expect(find).toHaveAttribute('aria-expanded', 'true');
+    await expect(findBox(nav)).toBeFocused();
+    const ring = await findBox(nav).evaluate((el) => {
+      const st = getComputedStyle(el);
+      return st.outlineStyle !== 'none' && st.outlineWidth !== '0px';
+    });
+    expect(ring, 'the find box shows a focus ring').toBe(true);
+
+    await nav.step(
+      '"lighthouse" is on every line of three pages, and once more on the last',
+      async () => {
+        await page.keyboard.type('lighthouse');
+        await expect(count(nav)).toHaveText('1 of 37 matches', { timeout: 10_000 });
+        const marks = nav.main.locator('.page[data-page-number="1"] .textLayer .highlight');
+        await expect(marks).toHaveCount(12);
+        await expect(nav.main.locator('.textLayer .highlight.selected')).toHaveCount(1);
+        await expect(marks.first()).toHaveText('lighthouse');
+      },
+    );
+
+    await nav.step('the marks are drawn in the palette’s mark colours', async () => {
+      const got = await nav.main
+        .locator('.textLayer .highlight')
+        .first()
+        .evaluate((el) => {
+          const all = [...document.querySelectorAll('.textLayer .highlight')];
+          const plain = all.find((m) => !m.classList.contains('selected'))!;
+          const selected = all.find((m) => m.classList.contains('selected'))!;
+          void el;
+          return {
+            plain: getComputedStyle(plain).backgroundColor,
+            selected: getComputedStyle(selected).backgroundColor,
+            ring: getComputedStyle(selected).outlineStyle,
+          };
+        });
+      expect(got.plain).toMatch(/0\.35\)$/); // see-through: the print shows
+      expect(got.selected).not.toBe(got.plain);
+      expect(got.ring).toBe('solid');
+    });
+
+    await nav.step(
+      'Enter and Next go on, Shift+Enter and Previous go back, round the ends',
+      async () => {
+        await page.keyboard.press('Enter');
+        await expect(count(nav)).toHaveText('2 of 37 matches');
+        // Tab from the box: Previous, then Next; Enter presses the one in focus.
+        await page.keyboard.press('Tab');
+        await expect(view(nav).getByRole('button', { name: 'Previous match' })).toBeFocused();
+        await page.keyboard.press('Tab');
+        await expect(view(nav).getByRole('button', { name: 'Next match' })).toBeFocused();
+        await page.keyboard.press('Enter');
+        await expect(count(nav)).toHaveText('3 of 37 matches');
+        await page.keyboard.press('Shift+Tab');
+        await page.keyboard.press('Enter');
+        await expect(count(nav)).toHaveText('2 of 37 matches');
+        await page.keyboard.press('Shift+Tab');
+        await expect(findBox(nav)).toBeFocused();
+        await page.keyboard.press('Shift+Enter');
+        await expect(count(nav)).toHaveText('1 of 37 matches');
+        await page.keyboard.press('Shift+Enter');
+        await expect(count(nav)).toHaveText('37 of 37 matches (went round to the other end)');
+        // The last match is on the last page, and the view went there.
+        await expect(toolbar(nav).locator('.pdfv-count')).toHaveText('(3 of 3)');
+      },
+    );
+
+    await nav.step('a word that is not there says so', async () => {
+      await findBox(nav).fill('zeppelin');
+      await expect(count(nav)).toHaveText('No matches');
+      await expect(nav.main.locator('.textLayer .highlight')).toHaveCount(0);
+    });
+
+    await nav.step(
+      'Escape closes the row, takes the marks away and returns to the button',
+      async () => {
+        {
+          const close = view(nav).getByRole('search').getByRole('button', { name: 'Close' });
+          await nav.tabTo(close, 6);
+          await page.keyboard.press('Enter'); // the Close button, by keyboard
+          await expect(view(nav).getByRole('search')).toBeHidden();
+          await expect(find).toBeFocused();
+          await page.keyboard.press('Enter'); // Find opens it again, the last word still in it
+          await expect(findBox(nav)).toBeFocused();
+          await expect(findBox(nav)).toHaveValue('zeppelin');
+        }
+        await page.keyboard.press('Control+a');
+        await page.keyboard.type('keeper');
+        await expect(count(nav)).toHaveText('1 of 1 match');
+        await expect(nav.main.locator('.textLayer .highlight')).toHaveCount(1);
+        await page.keyboard.press('Escape');
+        await expect(view(nav).getByRole('search')).toBeHidden();
+        await expect(nav.main.locator('.textLayer .highlight')).toHaveCount(0);
+        await expect(find).toBeFocused();
+        await expect(find).toHaveAttribute('aria-expanded', 'false');
+      },
+    );
+  });
+
+  test('Ctrl+F finds in the PDF while focus is in the view, and only then', async ({
+    page,
+    nav,
+  }) => {
+    await openOriginal(nav, HARBOURS);
+    await ready(nav);
+    // What reaches the document is what the app (and then the browser) would act on.
+    await page.evaluate(() => {
+      const seen: string[] = [];
+      (window as unknown as { __keys: string[] }).__keys = seen;
+      document.addEventListener('keydown', (ev) => {
+        if (ev.ctrlKey) seen.push(`${ev.key}:${ev.defaultPrevented}`);
+      });
+    });
+    const reached = () => page.evaluate(() => (window as unknown as { __keys: string[] }).__keys);
+    await nav.main.locator('.pdfv-scroll').focus();
+    await page.keyboard.press('Control+f');
+    await expect(findBox(nav)).toBeFocused();
+    expect((await reached()).filter((k) => k.startsWith('f:'))).toEqual([]); // stopped in the view
+    await page.keyboard.type('Tides');
+    await expect(count(nav)).toHaveText(/^1 of \d+ match/);
+    await page.keyboard.press('Escape');
+    // From the page's heading the key is not the view's.
+    await nav.heading.focus();
+    await page.keyboard.press('Control+f');
+    await expect(view(nav).getByRole('search')).toBeHidden();
+    // Outside the view the key is the app's (and the browser's) as before.
+    expect((await reached()).filter((k) => k.startsWith('f:'))).toHaveLength(1);
+  });
+});
+
+test.describe('the outline of a PDF', () => {
+  const panel = (nav: Navigator) => view(nav).getByRole('navigation', { name: /^Outline of / });
+
+  test('lists the file’s bookmarks and jumps to them, by keyboard alone', async ({ page, nav }) => {
+    await openOriginal(nav, HARBOURS);
+    await ready(nav);
+    const button = toolbar(nav).getByRole('button', { name: 'Outline' });
+    await expect(button).toHaveAttribute('aria-disabled', 'false');
+    await expect(panel(nav)).toBeHidden();
+    const width = () =>
+      nav.main.locator('.page[data-page-number="1"]').evaluate((el) => el.clientWidth);
+    const fitted = await width();
+
+    await button.focus();
+    await page.keyboard.press('Enter');
+    await expect(panel(nav)).toBeVisible();
+    await expect(button).toHaveAttribute('aria-expanded', 'true');
+    // The pages give the panel room, and the fit follows.
+    await expect.poll(width).toBeLessThan(fitted - 100);
+
+    await nav.step('three chapters, one with a section inside', async () => {
+      await expect(panel(nav).getByRole('button')).toHaveText([
+        'Chapter One: Harbours',
+        'Chapter Two: Tides',
+        'Section 2.1 Spring tides',
+        'Chapter Three: Lights',
+      ]);
+      await expect(panel(nav).locator('details')).toHaveCount(1);
+      await expect(panel(nav).locator('summary')).toHaveText('1 entry under “Chapter Two: Tides”');
+    });
+
+    await nav.step('Tab reaches an entry, Enter goes to its page', async () => {
+      const third = panel(nav).getByRole('button', { name: 'Chapter Three: Lights' });
+      await nav.tabTo(third, 12);
+      const ring = await third.evaluate((el) => getComputedStyle(el).outlineStyle !== 'none');
+      expect(ring, 'a focused entry shows a ring').toBe(true);
+      await page.keyboard.press('Enter');
+      await expect(toolbar(nav).locator('.pdfv-count')).toHaveText('(3 of 3)');
+      // The jump moves the pages, not the keyboard: the reader is still on the entry, now and
+      // when the page is drawn again (a zoom).
+      await expect(third).toBeFocused();
+      await toolbar(nav).getByRole('button', { name: 'Zoom in' }).click();
+      await expect(nav.main.locator('.page[data-page-number="3"][data-loaded="true"]')).toHaveCount(
+        1,
+      );
+      await expect(toolbar(nav).getByRole('button', { name: 'Zoom in' })).toBeFocused();
+      await toolbar(nav).getByRole('button', { name: 'Fit width' }).click();
+      await third.focus();
+      await page.keyboard.press('Shift+Tab');
+      await expect(
+        panel(nav).getByRole('button', { name: 'Section 2.1 Spring tides' }),
+      ).toBeFocused();
+      await page.keyboard.press('Enter');
+      await expect(toolbar(nav).locator('.pdfv-count')).toHaveText('(2 of 3)');
+    });
+
+    await nav.step('Escape closes the panel and returns to the button', async () => {
+      await page.keyboard.press('Escape');
+      await expect(panel(nav)).toBeHidden();
+      await expect(button).toBeFocused();
+      await expect.poll(width).toBe(fitted);
+    });
+  });
+
+  test('a file without one says so on the button', async ({ nav }) => {
+    await openOriginal(nav, SCANS);
+    await ready(nav);
+    const button = toolbar(nav).getByRole('button', { name: 'Outline' });
+    await expect(button).toHaveAttribute('aria-disabled', 'true');
+    await expect(button).toHaveAttribute('title', 'This PDF has no outline');
+    await button.click({ force: true }); // it says it is unavailable; pressing it does nothing
+    await expect(view(nav).locator('.pdfv-outline')).toBeHidden();
+  });
+});
+
 const PALETTES = [
   { name: 'light', prefs: { theme: 'navigator96', scheme: 'light' } },
   { name: 'dark', prefs: { theme: 'navigator96', scheme: 'dark' } },
@@ -708,6 +944,41 @@ for (const palette of PALETTES) {
       expect(got.link).toBe(got.want.fg);
     });
 
+    if (SHOTS) {
+      mkdirSync(SHOTS, { recursive: true });
+      await page.screenshot({ path: join(SHOTS, `pdf-view-${palette.name}.png`) });
+    }
+
+    await nav.step('find and the outline wear it too', async () => {
+      await toolbar(nav).getByRole('button', { name: 'Outline' }).click();
+      await toolbar(nav).getByRole('button', { name: 'Find' }).click();
+      await page.keyboard.type('schooner');
+      await expect(view(nav).locator('.pdfv-find-count')).toHaveText('1 of 12 matches');
+      const got = await view(nav).evaluate((v) => {
+        const probe = document.createElement('span');
+        v.append(probe);
+        const read = (prop: string, token: string) => {
+          probe.style.setProperty(prop, `var(${token})`);
+          return getComputedStyle(probe).getPropertyValue(prop);
+        };
+        const want = {
+          chrome: read('background-color', '--chrome-bg'),
+          page: read('background-color', '--page-bg'),
+          link: read('color', '--link'),
+        };
+        probe.remove();
+        return {
+          want,
+          find: getComputedStyle(v.querySelector('.pdfv-find')!).backgroundColor,
+          panel: getComputedStyle(v.querySelector('.pdfv-outline')!).backgroundColor,
+          entry: getComputedStyle(v.querySelector('button.pdfv-outline-item')!).color,
+        };
+      });
+      expect(got.find).toBe(got.want.chrome);
+      expect(got.panel).toBe(got.want.page);
+      expect(got.entry).toBe(got.want.link);
+    });
+
     await nav.step('axe finds nothing in the view', async () => {
       const results = await new AxeBuilder({ page }).include('.pdfv').analyze();
       expect(
@@ -719,8 +990,34 @@ for (const palette of PALETTES) {
 
     if (SHOTS) {
       mkdirSync(SHOTS, { recursive: true });
-      await page.screenshot({ path: join(SHOTS, `pdf-view-${palette.name}.png`) });
+      await page.screenshot({ path: join(SHOTS, `pdf-find-outline-${palette.name}.png`) });
     }
     await nav.snapshot(`pdf-view-${palette.name}`);
+  });
+}
+
+// Pictures of the states that are not the open view, for the record (only with WSP_PDF_SHOTS).
+for (const palette of PALETTES.slice(0, 3)) {
+  test(`${palette.name}: pictures of the error, password and large-file states`, async ({
+    page,
+    nav,
+  }) => {
+    test.skip(!SHOTS, 'set WSP_PDF_SHOTS to a directory to keep the pictures');
+    await page.addInitScript((prefs) => {
+      localStorage.setItem('wsp.navigator.prefs', JSON.stringify(prefs));
+    }, palette.prefs);
+    mkdirSync(SHOTS!, { recursive: true });
+    const shot = (name: string) =>
+      page.screenshot({ path: join(SHOTS!, `pdf-${name}-${palette.name}.png`) });
+    await openOriginal(nav, 'wsp://openstax/pdf-damaged');
+    await expect(view(nav).locator('.pdfv-error')).toBeVisible();
+    await shot('error-damaged');
+    await openOriginal(nav, 'wsp://openstax/pdf-locked');
+    await expect(view(nav).locator('.pdfv-locked')).toBeVisible();
+    await shot('password');
+    await nav.open(SHELF);
+    await nav.main.getByRole('link', { name: 'A 33 MiB atlas' }).click();
+    await expect(view(nav).locator('.pdfv-large')).toBeVisible();
+    await shot('large-document');
   });
 }

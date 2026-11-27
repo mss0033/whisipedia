@@ -55,6 +55,8 @@ export function pdfLinkAttributes(
     return;
   }
   const shown = displayUrl(url);
-  link.setAttribute('aria-label', target.kind === 'missing' ? `Not in library: ${shown}` : shown);
-  if (!link.title) link.title = shown;
+  const name = target.kind === 'missing' ? `Not in library: ${shown}` : shown;
+  link.setAttribute('aria-label', name);
+  link.title = name; // over rewriteAnchor's own, which keeps the address as written
+  if (target.kind === 'missing') link.dataset.missing = shown;
 }
