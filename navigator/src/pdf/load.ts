@@ -120,10 +120,12 @@ function httpError(status: number): PdfError {
 }
 
 /**
- * Ask for the first byte to learn whether the server sends ranges. `/v1/files` does (206 with the
- * total in Content-Range); `/v1/assets` ignores Range and answers 200 with the whole file, which is
- * then read from this same answer (asked twice, the library would read a ZIM entry twice; only a
- * file large enough that the reader is asked first is requested again after the answer).
+ * Ask for the first byte to learn whether the server sends ranges. `/v1/files` does, and since
+ * 2026-11 so does `/v1/assets` for a PDF inside an archive (206 with the total in Content-Range): a
+ * PDF is then read in pieces from either. A server that answers 200 with the whole file (an older
+ * API, something between that drops Range) is read from this same answer (asked twice, it would
+ * send the file twice; only a file large enough that the reader is asked first is requested again
+ * after the answer).
  */
 export async function probe(
   url: string,

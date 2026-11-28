@@ -40,6 +40,7 @@ import {
   pageHeading,
   wspLink,
 } from '../ui/components.ts';
+import { mountPageMedia } from '../ui/pagemedia.ts';
 import { audioDeck, videoPlayer } from '../ui/player.ts';
 import { type ArchiveContext, archiveBrowser } from './archive.ts';
 import { comicBar, comicView, isComic, looksLikeComic } from './comics.ts';
@@ -205,7 +206,7 @@ export function renderBody(
   const wrap = h('div', { class: 'doc-body', lang: doc.lang });
   if (doc.format === 'html' && doc.html) {
     const page = rewritePage(doc.html, doc.source_id);
-    const { fragment, stats, dir, seen } = sanitizeDocumentHtml(page, {
+    const { fragment, stats, dir, seen, media } = sanitizeDocumentHtml(page, {
       sourceId: doc.source_id,
       nativeId: doc.native_id,
       docId: doc.doc_id,
@@ -220,6 +221,9 @@ export function renderBody(
     const way = dir ?? (rewritten ? storedDir(doc.html) : undefined) ?? dirOf(doc.lang);
     if (way) wrap.dir = way;
     wrap.appendChild(fragment);
+    // The recordings and films the page embeds and the library holds: players, from the
+    // sanitiser's own list (ui/pagemedia.ts).
+    if (media.length) mountPageMedia(media, { life: reader?.signal });
     return rewritten
       ? { node: wrap, broken: stats.broken }
       : { node: wrap, broken: stats.broken, seen };
@@ -1249,6 +1253,11 @@ function seenByParsing(html: string): PageSeen {
       allowedImagePath(i.getAttribute('src') ?? ''),
     ).length,
     canvas: page.querySelectorAll('canvas').length,
+    recordings: [...page.querySelectorAll('audio, video')].filter((m) =>
+      [m, ...m.querySelectorAll('source')].some((x) =>
+        allowedImagePath(x.getAttribute('src') ?? ''),
+      ),
+    ).length,
   };
 }
 
@@ -1269,10 +1278,10 @@ export function emptyPageNotice(
   );
   const seen = counted ?? seenByParsing(html);
   const words = seen.text;
-  // Only what the reader shows counts: it drops video, audio, svg, object and embed, and pictures not
+  // Only what the reader shows counts: it drops svg, object and embed, recordings and pictures not
   // in the library (Ghost's admin shell, only its loading animation; Instagram's, only a data: splash
   // logo, 2026-10-21).
-  const media = seen.frames > 0 || seen.images > 0;
+  const media = seen.frames > 0 || seen.images > 0 || (seen.recordings ?? 0) > 0;
   // A page that is only a canvas and its scripts is a program (ncase.me's polygon games): nothing of
   // it shows here, where page scripts never run.
   const program = !media && seen.canvas > 0;

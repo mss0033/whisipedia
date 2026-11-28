@@ -1376,6 +1376,69 @@ Status of this Memo
     entities: [],
   },
   {
+    // An archived page with its site's own players (`<audio>`, `<video>`), as a crawled site has
+    // them: the files are in the archive (mock/files.ts `MEDIA`), the page's own attributes are
+    // hostile or useless (autoplay, handlers, addresses elsewhere). e2e/media.spec.ts.
+    source_id: 'openstax',
+    native_id: 'media-shelf',
+    title: 'A Shelf of Recordings (fixture)',
+    kind: 'books',
+    lang: 'en',
+    license: 'CC-BY-4.0',
+    url_native: 'https://openstax.org/details/media-shelf',
+    format: 'html',
+    versions: [
+      {
+        revision: '1',
+        timestamp: T('2026-11-27'),
+        html: `<p>The harbour tone, twenty seconds of it:</p>
+<audio class="wp-audio-shortcode" controls autoplay loop preload="auto" onplay="document.title='pwned'" src="/v1/assets/openstax/1/media/tone.wav">Your browser does not play audio: <a href="https://cdn.example.org/tone.wav">get the file</a>.</audio>
+<p>The test card:</p>
+<video controls autoplay muted width="320" onloadeddata="document.title='pwned'">
+<source src="https://cdn.example.org/clip.mp4" type="video/mp4">
+<source src="/v1/assets/openstax/1/media/clip.rm" type="video/x-pn-realvideo">
+<source src="/v1/assets/openstax/1/media/clip.webm" type="video/webm">
+<track kind="captions" srclang="en" label="English" src="/v1/assets/openstax/1/media/clip.en.vtt" default>
+<track kind="captions" srclang="fr" label="Ailleurs" src="https://cdn.example.org/clip.fr.vtt">
+</video>
+<p>A format no browser plays:</p>
+<audio><source src="/v1/assets/openstax/1/media/tone.ra" type="audio/x-pn-realaudio"></audio>
+<p>A station that is not in the library:</p>
+<audio controls autoplay src="https://radio.example.org/live.mp3"></audio>
+<div data-wsp-role="media" data-src="https://radio.example.org/live.mp3">A box that only says it is a player.</div>
+<p>That is the shelf.</p>`,
+      },
+    ],
+    links: [],
+    entities: [],
+  },
+  {
+    // Players whose files do not play: one the archive was saved without (404, the commonest: NCERT's
+    // audiobooks), one larger than the library reads out of an archive, one that is no recording.
+    source_id: 'openstax',
+    native_id: 'media-gaps',
+    title: 'Recordings That Do Not Play (fixture)',
+    kind: 'books',
+    lang: 'en',
+    license: 'CC-BY-4.0',
+    url_native: 'https://openstax.org/details/media-gaps',
+    format: 'html',
+    versions: [
+      {
+        revision: '1',
+        timestamp: T('2026-11-27'),
+        html: `<p>Chapter one, read aloud:</p>
+<audio controls src="/v1/assets/openstax/1/media/missing.mp3"></audio>
+<p>The whole film:</p>
+<video controls src="/v1/assets/openstax/1/media/huge.mp4"></video>
+<p>A file that is no recording:</p>
+<audio controls src="/v1/assets/openstax/1/media/noise.mp3"></audio>`,
+      },
+    ],
+    links: [],
+    entities: [],
+  },
+  {
     source_id: 'medlineplus',
     native_id: 'vaccines',
     title: 'Vaccines (Immunizations)',

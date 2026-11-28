@@ -685,7 +685,7 @@ test.describe('files that do not open', () => {
 });
 
 test.describe('a PDF an archived page links to', () => {
-  test('opens in the same view under its link, read whole; a second click closes it', async ({
+  test('opens in the same view under its link, read by ranges; a second click closes it', async ({
     page,
     nav,
   }) => {
@@ -700,10 +700,13 @@ test.describe('a PDF an archived page links to', () => {
     await expect(nav.main.locator('iframe')).toHaveCount(0);
     await expect(toolbar(nav)).toHaveAccessibleName('PDF: Harbours, Tides and Lights');
     await expect(nav.main.locator('.textLayer').first()).toContainText('Chapter One: Harbours');
-    // The asset route sends no ranges: one request, the whole file, read from that one answer.
-    expect(seen.filter((s) => s.includes('/v1/assets/'))).toEqual([
-      '200 /v1/assets/openstax/1/books/outline.pdf [bytes=0-0]',
-    ]);
+    // The asset route sends ranges (P7a): the first byte to learn so, then what each page needs.
+    // Never the whole file.
+    const file = seen.filter((s) => s.includes('/v1/assets/'));
+    expect(file[0]).toBe('206 /v1/assets/openstax/1/books/outline.pdf [bytes=0-0]');
+    expect(file.length).toBeGreaterThan(1);
+    for (const one of file)
+      expect(one).toMatch(/^206 \/v1\/assets\/openstax\/1\/books\/outline\.pdf \[bytes=\d+-\d+\]$/);
     expect(page.workers()).toHaveLength(1);
 
     await link.click();

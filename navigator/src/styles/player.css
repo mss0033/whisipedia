@@ -351,3 +351,146 @@
   height: 100%;
   aspect-ratio: auto;
 }
+
+/*
+ * Players in a page (ui/pagemedia.ts): a site's own recordings and films, played from the archive.
+ * Drawn from the palette's tokens, not a skin: they sit in the page's text and wear what the window
+ * wears, light or dark, in every palette. The picture is the browser's own <video>.
+ */
+.pm {
+  display: block;
+  max-width: 44rem;
+  margin: 0.8em 0;
+  font: 0.8125rem var(--ui-font);
+  color: var(--chrome-fg);
+  background: var(--chrome-bg);
+  box-shadow: var(--bevel-out);
+  padding: 3px;
+}
+.pm audio {
+  display: none;
+}
+.pm-screen {
+  background: #000;
+  box-shadow: var(--bevel-in);
+  padding: 2px;
+}
+.pm-screen video {
+  display: block;
+  width: 100%;
+  max-height: 70vh;
+  background: #000;
+}
+.pm-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+  padding: 4px;
+}
+.pm-bar .btn {
+  padding: 3px 8px;
+}
+.pm-play {
+  min-width: 2.6em;
+}
+.pm-mute[aria-pressed="true"] {
+  box-shadow: var(--bevel-in);
+}
+.pm-seek {
+  flex: 1 1 8rem;
+  min-width: 6rem;
+  accent-color: var(--accent);
+}
+.pm-volume {
+  flex: 0 1 5rem;
+  min-width: 3rem;
+  accent-color: var(--accent);
+}
+.pm-time {
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.pm-cc {
+  font: inherit;
+  color: var(--field-fg);
+  background: var(--field-bg);
+  border: 0;
+  box-shadow: var(--bevel-in);
+  padding: 2px 4px;
+  max-width: 10rem;
+}
+.pm a {
+  color: var(--chrome-fg);
+}
+.pm-name {
+  display: flex;
+  gap: 0.6em;
+  align-items: baseline;
+  padding: 0 4px 3px;
+  min-width: 0;
+}
+.pm-file {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.pm-format {
+  font-family: ui-monospace, Menlo, Consolas, monospace;
+  font-size: 0.75rem;
+  letter-spacing: 0.06em;
+}
+/* The words being spoken, in the field's colours: readable in every palette, in and out of full screen. */
+.pm-cues {
+  margin: 3px 4px;
+  padding: 4px 8px;
+  min-height: 1.5em;
+  font: 1rem var(--page-font);
+  white-space: pre-line;
+  text-align: center;
+  color: var(--field-fg);
+  background: var(--field-bg);
+  box-shadow: var(--bevel-in);
+}
+.pm-notice {
+  margin: 3px 4px 4px;
+  padding: 4px 8px;
+  color: var(--field-fg);
+  background: var(--field-bg);
+  box-shadow: var(--bevel-in);
+}
+.pm-notice a {
+  color: var(--field-fg);
+}
+.pm-notice:empty {
+  display: none;
+}
+.pm-notice:focus-visible {
+  outline: 2px solid var(--field-fg);
+  outline-offset: 1px;
+}
+.pm.is-broken .pm-seek,
+.pm.is-broken .pm-volume {
+  opacity: 0.5;
+}
+.pm:fullscreen {
+  max-width: none;
+  display: flex;
+  flex-direction: column;
+}
+.pm:fullscreen .pm-screen {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: grid;
+}
+.pm:fullscreen .pm-screen video {
+  max-height: none;
+  height: 100%;
+}
+@media print {
+  .pm-bar,
+  .pm-screen,
+  .pm-cues {
+    display: none;
+  }
+}

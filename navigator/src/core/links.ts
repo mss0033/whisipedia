@@ -299,6 +299,12 @@ const KEEP = new Set([
 const GLOBAL_ATTRS = new Set(['id', 'title', 'lang', 'dir']);
 /** The one data attribute kept: rewrites mark what they added (classes are dropped). */
 export const ROLE_ATTR = 'data-wsp-role';
+/**
+ * Roles only the sanitiser gives: a page that writes one itself does not get it (a forged
+ * `data-wsp-role="media"` must never be taken for a player the sanitiser checked; 2026-11 review X3).
+ */
+export const MEDIA_ROLE = 'media';
+const OWN_ROLES = new Set([MEDIA_ROLE]);
 const TAG_ATTRS: Record<string, Set<string>> = {
   a: new Set(['href']),
   img: new Set(['src', 'alt', 'width', 'height']),
@@ -360,6 +366,8 @@ export interface PageSeen {
   images: number;
   frames: number;
   canvas: number;
+  /** Recordings and films the library holds, which get a player. */
+  recordings?: number;
 }
 const SEEN_TEXT_CAP = 4000;
 const SEEN_RAW_CAP = 40_000; // before whitespace is collapsed
@@ -645,6 +653,100 @@ function navigationTitle(el: Element): string {
   return text.length > 0 && text.length <= 80 ? text : 'Navigation';
 }
 
+/** One way to fetch a recording: a library asset path and the type the page gave it ('' if none). */
+export interface MediaSource {
+  path: string;
+  type: string;
+}
+
+/** Captions or subtitles for a recording, held in the library. */
+export interface MediaTrack {
+  path: string;
+  kind: 'captions' | 'subtitles';
+  label: string;
+  lang: string;
+}
+
+/**
+ * A recording or film the page embeds and the library holds: where the player goes (`el`, on the
+ * page with a plain download link in it until `ui/pagemedia.ts` builds the player) and what it
+ * plays. Every path has passed `allowedImagePath`; nothing else of the page's element is kept
+ * (no autoplay, no loop, no handlers, no remote address).
+ */
+export interface MediaSlot {
+  el: HTMLElement;
+  kind: 'audio' | 'video';
+  sources: MediaSource[];
+  tracks: MediaTrack[];
+  /** A film's still picture, when the library holds it. */
+  poster: string | null;
+  /** The file's name, for the label and the download link. */
+  name: string;
+}
+
+/** Sources and tracks read from one element at most: a page cannot make a player of a thousand. */
+const MEDIA_SOURCES_MAX = 6;
+const MEDIA_TRACKS_MAX = 8;
+const MEDIA_TYPE_RE =
+  /^[a-z0-9][\w.+-]{0,40}\/[a-z0-9][\w.+-]{0,60}(?:;\s*codecs="?[\w.,\s-]{1,80}"?)?$/i;
+
+/** The file name at the end of an asset path, as a person would read it. */
+export function assetName(path: string): string {
+  const last = path.split('?')[0]!.split('/').pop() ?? '';
+  let name = last;
+  try {
+    name = decodeURIComponent(last);
+  } catch {
+    // a stray "%": the name as written
+  }
+  // An entry named for its query string ("song.mp3?_=1", WordPress players) is still song.mp3.
+  return name.split('?')[0]!.trim() || 'recording';
+}
+
+function mediaSlot(el: Element, tag: 'audio' | 'video'): MediaSlot | null {
+  const sources: MediaSource[] = [];
+  const seenPaths = new Set<string>();
+  const add = (src: string | null, type: string | null): void => {
+    const path = src ? allowedImagePath(src.trim()) : null;
+    if (!path || seenPaths.has(path) || sources.length >= MEDIA_SOURCES_MAX) return;
+    seenPaths.add(path);
+    const kind = (type ?? '').trim();
+    sources.push({ path, type: MEDIA_TYPE_RE.test(kind) ? kind : '' });
+  };
+  add(el.getAttribute('src'), el.getAttribute('type'));
+  const children = Array.from(el.children);
+  for (const c of children)
+    if (c.localName === 'source') add(c.getAttribute('src'), c.getAttribute('type'));
+  if (!sources.length) return null;
+  const tracks: MediaTrack[] = [];
+  for (const c of children) {
+    if (c.localName !== 'track' || tracks.length >= MEDIA_TRACKS_MAX) continue;
+    const kind = (c.getAttribute('kind') ?? 'subtitles').toLowerCase();
+    const path = allowedImagePath((c.getAttribute('src') ?? '').trim());
+    if (!path || (kind !== 'captions' && kind !== 'subtitles')) continue;
+    const lang = (c.getAttribute('srclang') ?? '').trim();
+    tracks.push({
+      path,
+      kind,
+      lang: /^[A-Za-z]{2,8}(?:-[A-Za-z0-9]{1,8})*$/.test(lang) ? lang : '',
+      label: (c.getAttribute('label') ?? '').replace(/\s+/g, ' ').trim().slice(0, 60),
+    });
+  }
+  const poster =
+    tag === 'video' ? allowedImagePath((el.getAttribute('poster') ?? '').trim()) : null;
+  const name = assetName(sources[0]!.path);
+  // Until the player is built (or where none is: a view that does not build players), the file is
+  // a plain link to save it.
+  const link = document.createElement('a');
+  link.setAttribute('href', sources[0]!.path);
+  link.setAttribute('download', name);
+  link.textContent = name;
+  const box = document.createElement('div');
+  box.setAttribute(ROLE_ATTR, MEDIA_ROLE);
+  box.append(tag === 'video' ? 'Film: ' : 'Recording: ', link);
+  return { el: box, kind: tag, sources, tracks, poster, name };
+}
+
 export function sanitizeDocumentHtml(
   html: string,
   ctx: LinkContext,
@@ -654,11 +756,15 @@ export function sanitizeDocumentHtml(
   /** The page's own direction (`<body dir>`, else `<html dir>`): the authority, above its language tag. */
   dir: 'rtl' | 'ltr' | 'auto' | undefined;
   seen: PageSeen;
+  /** The recordings and films kept, in page order: the players are built from this list, never
+   * from a search of the page for elements that look like one. */
+  media: MediaSlot[];
 } {
   const parsed = new DOMParser().parseFromString(html, 'text/html');
   const out = document.createDocumentFragment();
   const stats: SanitizeStats = { links: 0, broken: 0, removed: 0 };
   const seen: PageSeen = { text: '', images: 0, frames: 0, canvas: 0 };
+  const media: MediaSlot[] = [];
   const see = (text: string | null): void => {
     // Kept as written and collapsed once at the end, as the text of the whole page was: collapsed
     // node by node, the indentation of pretty-printed markup counted as words.
@@ -721,6 +827,20 @@ export function sanitizeDocumentHtml(
         stats.links += 1;
         continue;
       }
+      if (
+        (tag === 'audio' || tag === 'video') &&
+        !HIDDEN_CLASSES.some((c) => el.classList.contains(c))
+      ) {
+        // A recording or film the library holds gets a player (ui/pagemedia.ts); one it does not
+        // hold (a remote address, a blob, nothing) is dropped as before.
+        const slot = mediaSlot(el, tag);
+        if (slot) {
+          media.push(slot);
+          if (!inHeading) seen.recordings = (seen.recordings ?? 0) + 1;
+          dest.appendChild(slot.el);
+          continue;
+        }
+      }
       if (DROP.has(tag) || HIDDEN_CLASSES.some((c) => el.classList.contains(c))) {
         seeDropped(el, tag);
         stats.removed += 1;
@@ -776,7 +896,8 @@ export function sanitizeDocumentHtml(
         if (name === 'href') continue;
         if (name === ROLE_ATTR) {
           // A styling hook set by the page rewrites (threads): a short word, never read aloud.
-          if (/^[a-z-]{1,32}$/.test(attr.value)) copy.setAttribute(ROLE_ATTR, attr.value);
+          if (/^[a-z-]{1,32}$/.test(attr.value) && !OWN_ROLES.has(attr.value))
+            copy.setAttribute(ROLE_ATTR, attr.value);
           continue;
         }
         if (!GLOBAL_ATTRS.has(name) && !allowed?.has(name)) continue;
@@ -880,7 +1001,7 @@ export function sanitizeDocumentHtml(
   seen.text = seen.text.replace(/\s+/g, ' ').trim().slice(0, SEEN_TEXT_CAP);
   const dir =
     ownDir(parsed.body?.getAttribute('dir')) ?? ownDir(parsed.documentElement?.getAttribute('dir'));
-  return { fragment: out, stats, dir, seen };
+  return { fragment: out, stats, dir, seen, media };
 }
 
 /**

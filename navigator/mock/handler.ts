@@ -749,6 +749,13 @@ export function handle(
   if (path.startsWith('/v1/documents/')) {
     return err(404, 'doc_id_not_encoded', 'put the doc id in ONE path segment (`/` as %2F)');
   }
+  if (path.startsWith('/v1/assets/') && path.endsWith('/huge.mp4'))
+    // Larger than the library reads out of an archive (zimread.MAX_SEND_BYTES).
+    return err(
+      404,
+      'asset_too_large',
+      'huge.mp4 is larger than this server reads out of an archive',
+    );
   if (path.startsWith('/v1/assets/'))
     return err(404, 'asset_not_found', 'the mock holds no images');
   const sourceMatch = /^\/v1\/sources\/([^/]+)$/.exec(path);
