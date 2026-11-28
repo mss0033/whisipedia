@@ -140,6 +140,62 @@ def test_a_source_that_raises_is_reported_and_the_others_are_indexed(
         assert ix.index.has_source(BROKEN)
 
 
+def test_a_source_refused_at_its_memory_ceiling_is_its_own_failure(tmp_path: Path) -> None:
+    """A step that would not fit under the memory ceiling is refused for the size of its source, before
+    it takes the memory: the build goes on (a ``MemoryError`` proper still ends it, below). Ending the
+    run would leave every later source unindexed each night until the ceiling of that one was raised."""
+    from wsp_core.memory import MemoryCeilingError
+
+    adapter = Adapter()
+    adapter.fail = MemoryCeilingError("sealing aaa-broken/x needs about 7,172 MiB more memory, but ...")
+    with indexer(tmp_path, adapter) as ix:
+        broken, good = ix.build()
+        assert broken.error is not None
+        assert broken.error.startswith("MemoryCeilingError: sealing aaa-broken/x needs")
+        assert broken.indexed is None
+        assert (good.error, good.indexed, good.upserted) == (None, GID, 2)
+        assert not is_sealed(generation_dir(ix.refinery, BROKEN, GID))
+        assert not ix.index.has_source(BROKEN)
+
+
+def test_an_error_raised_from_a_ceiling_refusal_is_the_source_s_failure_too(tmp_path: Path) -> None:
+    from wsp_core.memory import MemoryCeilingError
+
+    wrapped = RuntimeError("refine failed")
+    wrapped.__cause__ = MemoryCeilingError("does not fit")
+    adapter = Adapter()
+    adapter.fail = wrapped
+    with indexer(tmp_path, adapter) as ix:
+        broken, good = ix.build()
+        assert broken.error == "RuntimeError: refine failed"
+        assert (good.error, good.indexed) == (None, GID)
+
+
+def test_a_ceiling_refusal_met_while_memory_ran_out_still_ends_the_build(tmp_path: Path) -> None:
+    from wsp_core.memory import MemoryCeilingError
+
+    refusal = MemoryCeilingError("does not fit")
+    refusal.__context__ = MemoryError()
+    adapter = Adapter()
+    adapter.fail = refusal
+    with indexer(tmp_path, adapter) as ix, pytest.raises(MemoryCeilingError):
+        ix.build()
+    assert not (tmp_path / "index" / "refinery" / GOOD).exists()
+
+
+def test_a_ceiling_refusal_raised_from_a_stop_still_ends_the_build(tmp_path: Path) -> None:
+    """The refusal itself is not a stop; what it was raised from still is (the storage went away)."""
+    from wsp_core.memory import MemoryCeilingError
+
+    refusal = MemoryCeilingError("does not fit")
+    refusal.__cause__ = OSError(errno.ESTALE, "Stale file handle")
+    adapter = Adapter()
+    adapter.fail = refusal
+    with indexer(tmp_path, adapter) as ix, pytest.raises(MemoryCeilingError):
+        ix.build()
+    assert not (tmp_path / "index" / "refinery" / GOOD).exists()
+
+
 def _wrapped_estale() -> RuntimeError:
     try:
         raise OSError(errno.ESTALE, "Stale file handle")

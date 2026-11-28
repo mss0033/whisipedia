@@ -46,7 +46,7 @@ from wsp_adapters.entries import EntrySource, Redirect
 from wsp_core.diag import LOG as DIAG
 from wsp_core.diag import phase
 from wsp_core.errors import FetchError
-from wsp_core.memory import memory_line
+from wsp_core.memory import MemoryCeilingError, memory_line
 from wsp_core.model import (
     DocRecord,
     FetchResult,
@@ -130,6 +130,11 @@ log = logging.getLogger(__name__)
 # What ends a build however many sources are left: a stop asked for (an interrupt, a cancelled step),
 # a lock held elsewhere, memory running out (the next source would only fail the same way), and an
 # index that does not hold what its state says (rebuilt alone: the operator decides, audit 2026-10-12).
+# Not a :class:`~wsp_core.memory.MemoryCeilingError`: a step refused for the size of *its* source,
+# before the structure that would not fit was built, says little about the next source (only those of a
+# million documents or more ask at all). Ending the run there would leave every later source unindexed
+# night after night, until someone raised the ceiling for that one. The source is reported as failed:
+# the run exits non-zero and, as after any failed source, leaves rank, suggest and spell as they were.
 _STOPS: tuple[type[BaseException], ...] = (
     MemoryError,
     ResourceBusyError,
@@ -150,7 +155,9 @@ def _stops_the_run(exc: BaseException) -> bool:
     cur: BaseException | None = exc
     while cur is not None and id(cur) not in seen:
         seen.add(id(cur))
-        if isinstance(cur, _STOPS) or classify(cur) in _MACHINE_KINDS:
+        if not isinstance(cur, MemoryCeilingError) and (
+            isinstance(cur, _STOPS) or classify(cur) in _MACHINE_KINDS
+        ):
             return True
         cur = cur.__cause__ or cur.__context__
     return False

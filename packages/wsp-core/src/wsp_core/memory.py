@@ -95,7 +95,8 @@ def memory_line(cgroup: Path | None = None) -> str:
 
 class MemoryCeilingError(MemoryError):
     """A step would need more memory than its cgroup's ceiling leaves: refused before it stalls there.
-    A ``MemoryError``, so the orchestrator files it under resources, not under the source's attempts."""
+    A ``MemoryError``, so the orchestrator files a step's under resources, not under the source's
+    attempts; ``wsp index build`` treats it as that source's failure and goes on with the others."""
 
 
 def _limit(path: Path) -> int | None:
