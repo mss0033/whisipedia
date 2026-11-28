@@ -12,7 +12,9 @@ resumably (see :mod:`wsp_index.delta` for the diff):
   idempotent);
 * documents the new generation dropped are deleted last, in committed chunks, the same way.
 
-Peak memory is the old generation's key index (~32 bytes a document) plus one part's changed rows.
+Peak memory is one part's changed rows plus the diff: for an old generation under
+:data:`DISK_DIFF_DOCS` documents its key index in memory (121 bytes a document at the peak), for a
+larger one a bounded join on the local disk (:mod:`wsp_index.diskdiff`), whatever its size.
 """
 
 from __future__ import annotations
@@ -27,12 +29,25 @@ from typing import Protocol, cast, runtime_checkable
 import numpy as np
 
 from wsp_core.ids import DocId
+from wsp_core.memory import require_memory
 from wsp_core.model import ChangeKind, ChangeRecord, DocRecord
 from wsp_core.ports import ChangeFeed, LexicalIndex
-from wsp_index.delta import KeyIndex, OldHashes, id_keys, part_delta, removed_records
+from wsp_index.delta import (
+    KEY_INDEX_CHECK_DOCS,
+    KEY_INDEX_PEAK_BYTES,
+    KeyIndex,
+    OldHashes,
+    id_keys,
+    part_delta,
+    removed_records,
+)
+from wsp_index.diskdiff import DiffPlan, build_plan, planned_part_delta, planned_removals, sweep, usable
 from wsp_index.refinery import PARTS_DIR, RefineryReader, is_sealed
 
 DELETE_CHUNK = 50_000
+# An old generation of this many documents or more is diffed on the local disk (when the caller gives
+# a work directory): below it the in-memory key index peaks under about 120 MB and is a little faster.
+DISK_DIFF_DOCS = 1_000_000
 
 
 @dataclass(frozen=True, slots=True)
@@ -127,8 +142,20 @@ def refresh(
     *,
     progress: Callable[[str], None] | None = None,
     derive_old: bool = False,
+    work_dir: Path | None = None,
+    disk_diff_docs: int | None = None,
 ) -> SyncStats:
     """Diff two generations and apply the difference to ``index`` and ``feed``, part by part.
+
+    ``work_dir``: a directory on the local disk for the diff's files (the indexer gives
+    ``<index>/work/_diff``). With it, an ``old`` generation of ``disk_diff_docs`` documents or more
+    (:data:`DISK_DIFF_DOCS` unless given) is
+    diffed there in bounded memory (:mod:`wsp_index.diskdiff`), with the same result; the files are
+    removed when the refresh ends or fails, and those a killed run left at the next refresh. Without
+    it, or on a network filesystem, the diff is in memory at any size, and refused where it cannot fit
+    under the memory ceiling (:class:`~wsp_core.memory.MemoryCeilingError`). Without ``old`` there is
+    no diff; the leftovers of a source the index holds are still found with an in-memory key index of
+    ``new`` (:func:`_orphans`), which is asked of the ceiling before the first part is loaded.
 
     A document is upserted when its text or its index fingerprint (title, language, aliases, byline)
     changed; ``derive_old`` computes the fingerprints ``old`` was refined without (a refine-again:
@@ -171,6 +198,19 @@ def refresh(
             f"  {new.source_id}: no other Refinery generation to find leftover documents in; if one was "
             "deleted by hand, `wsp index rebuild-lexical` clears what it left in the search index"
         )
+    if (
+        old is None
+        and held
+        and bulk is not None
+        and len(new) >= KEY_INDEX_CHECK_DOCS
+        and _other_generations(new)
+    ):
+        # The leftovers are found last, with a key index of ``new`` in memory (:func:`_orphans`): asked
+        # now, not after every part has been loaded (and, without a feed, would be loaded again).
+        require_memory(
+            KEY_INDEX_PEAK_BYTES * len(new),
+            f"finding the leftover documents of {new.source_id} (a key index of {len(new):,} documents)",
+        )
     # A first load of a source the index has never held needs no delete-before-add per document.
     add_only = bulk is not None and old is None and not held
     resume_part = state["parts"] if resumed else -1  # committed perhaps, but not checkpointed
@@ -183,57 +223,77 @@ def refresh(
             return checkpointing.publish(records, checkpoint=(key, json.dumps(mark)))
         return feed.publish(records)
 
-    keys = KeyIndex.build(old, progress, derive_missing=derive_old) if old is not None else KeyIndex.empty()
-    hashes = OldHashes(old)
-    matched = np.zeros(len(keys), np.bool_)
-    cursor: str | None = None
-    for part in range(new.n_parts):
-        if part < state["parts"]:  # done before a crash: only re-mark what it matched
-            d = part_delta(new, part, keys, hashes, with_documents=False)
-            matched[d.matched] = True
-            continue
-        d = part_delta(new, part, keys, hashes)
-        matched[d.matched] = True
-        if d.documents:
-            if add_only and bulk is not None and part != resume_part:
-                bulk.upsert(d.documents, replace=False)
+    plan: DiffPlan | None = None
+    keys = KeyIndex.empty()
+    if work_dir is not None and usable(work_dir):
+        sweep(work_dir)  # what a killed run of any source left behind
+        if old is not None and len(old) >= (DISK_DIFF_DOCS if disk_diff_docs is None else disk_diff_docs):
+            plan = build_plan(old, new, work_dir, derive_old=derive_old, progress=progress)
+    try:
+        if old is not None and plan is None:
+            keys = KeyIndex.build(old, progress, derive_missing=derive_old)
+        hashes = OldHashes(old)
+        matched = np.zeros(len(keys), np.bool_)
+        cursor: str | None = None
+        for part in range(new.n_parts):
+            if plan is not None:
+                if part < state["parts"]:  # done before a crash; the plan holds the removals already
+                    continue
+                d = planned_part_delta(new, part, plan, hashes)
+            elif part < state["parts"]:  # done before a crash: only re-mark what it matched
+                d = part_delta(new, part, keys, hashes, with_documents=False)
+                matched[d.matched] = True
+                continue
             else:
-                index.upsert(d.documents)
-        _commit(index)
-        state["parts"] = part + 1
-        state["upserted"] += len(d.documents)
-        cursor = publish(d.records) or cursor
-        if progress and (part % 16 == 15 or part == new.n_parts - 1):
-            progress(
-                f"  index {new.source_id}/{new.generation_id}: part {part + 1}/{new.n_parts}, "
-                f"{state['upserted']:,} upserted"
+                d = part_delta(new, part, keys, hashes)
+                matched[d.matched] = True
+            if d.documents:
+                if add_only and bulk is not None and part != resume_part:
+                    bulk.upsert(d.documents, replace=False)
+                else:
+                    index.upsert(d.documents)
+            _commit(index)
+            state["parts"] = part + 1
+            state["upserted"] += len(d.documents)
+            cursor = publish(d.records) or cursor
+            if progress and (part % 16 == 15 or part == new.n_parts - 1):
+                progress(
+                    f"  index {new.source_id}/{new.generation_id}: part {part + 1}/{new.n_parts}, "
+                    f"{state['upserted']:,} upserted"
+                )
+        if plan is not None:
+            # Deterministic order: the first ``removed`` were deleted and published before a crash.
+            gone: Iterator[ChangeRecord] = planned_removals(
+                plan, hashes, new.generation_id, skip=state["removed"]
             )
-    if old is not None:
-        # Deterministic order: the first ``removed`` were deleted and published before a crash.
-        gone: Iterator[ChangeRecord] = itertools.islice(
-            removed_records(keys, matched, hashes, new.generation_id), state["removed"], None
-        )
-    elif held and bulk is not None:
-        # A chunk recorded, then perhaps deleted, but not published goes first (deleting again is
-        # harmless); the scan resumes past it.
-        redo = [_removal(d, new) for d in pending]
-        gone = itertools.chain(redo, _orphans(bulk, new))
-    else:
-        gone = iter(())
-    while chunk := list(itertools.islice(gone, DELETE_CHUNK)):
-        ids = [c.doc_id for c in chunk]
-        if old is None and checkpointing is not None:
-            # Found from the index, which forgets them once deleted: recorded before the delete, so a
-            # crash between the delete and the publish below cannot lose their change records.
-            pending = [str(d) for d in ids]
-            publish([])
-        index.delete(ids)
-        _commit(index)
-        state["removed"] += len(chunk)
-        state["deleted"] += len(chunk)
-        if old is None:
-            pending = []
-        cursor = publish(chunk) or cursor
+        elif old is not None:
+            gone = itertools.islice(
+                removed_records(keys, matched, hashes, new.generation_id), state["removed"], None
+            )
+        elif held and bulk is not None:
+            # A chunk recorded, then perhaps deleted, but not published goes first (deleting again is
+            # harmless); the scan resumes past it.
+            redo = [_removal(d, new) for d in pending]
+            gone = itertools.chain(redo, _orphans(bulk, new))
+        else:
+            gone = iter(())
+        while chunk := list(itertools.islice(gone, DELETE_CHUNK)):
+            ids = [c.doc_id for c in chunk]
+            if old is None and checkpointing is not None:
+                # Found from the index, which forgets them once deleted: recorded before the delete, so a
+                # crash between the delete and the publish below cannot lose their change records.
+                pending = [str(d) for d in ids]
+                publish([])
+            index.delete(ids)
+            _commit(index)
+            state["removed"] += len(chunk)
+            state["deleted"] += len(chunk)
+            if old is None:
+                pending = []
+            cursor = publish(chunk) or cursor
+    finally:
+        if plan is not None:
+            plan.close()
     return SyncStats(state["upserted"], state["deleted"], cursor)
 
 

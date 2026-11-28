@@ -20,6 +20,13 @@ Exactness: a document is unchanged when its 128-bit id fingerprint and 64-bit co
 match (a false match needs a blake2b-128 collision between two ids, or a 64-bit collision between
 two versions of one document's blake3 hash), and its index fingerprints match or one is missing.
 Equal 64-bit halves of different ids are handled.
+
+The key index measured 121 bytes a document at its peak on a real copy (2026-11-27: the per-part
+arrays are joined, sorted and copied), not 32: 5.7 GB for Stack Exchange's 46.9 M documents. It is
+therefore the diff of *small* generations only. :func:`wsp_index.sync.refresh` diffs a larger one on
+the local disk (:mod:`wsp_index.diskdiff`: the same keys, the same :meth:`KeyIndex.find` and the same
+rule, a bucket at a time), and :meth:`KeyIndex.build` refuses, naming the memory ceiling, a generation
+whose index cannot fit under it, instead of standing still there with no error.
 """
 
 from __future__ import annotations
@@ -35,6 +42,7 @@ import numpy.typing as npt
 import pyarrow as pa
 
 from wsp_core.ids import DocId
+from wsp_core.memory import require_memory
 from wsp_core.model import ChangeKind, ChangeRecord, DocRecord
 from wsp_index.refinery import (
     COLUMNS,
@@ -47,6 +55,12 @@ from wsp_index.refinery import (
 
 U64 = npt.NDArray[np.uint64]
 I64 = npt.NDArray[np.int64]
+
+# Measured peak of :meth:`KeyIndex.build` per document (plan E, 2026-11-27: 653,735 and 4,671,721
+# documents of the real Stack Exchange copy, the slope between the two).
+KEY_INDEX_PEAK_BYTES = 121
+# From this many documents :meth:`KeyIndex.build` asks first whether its peak fits the memory ceiling.
+KEY_INDEX_CHECK_DOCS = 1_000_000
 
 KEY_COLUMNS = ("doc_id", "content_hash")
 DIFF_COLUMNS = (*KEY_COLUMNS, INDEX_HASH)  # ``index_hash`` is optional: absent in older part files
@@ -87,6 +101,21 @@ def derived_index_keys(reader: RefineryReader, part: int) -> U64:
     return np.fromiter((row_fingerprint(r) for r in rows), np.uint64, len(rows))
 
 
+def part_keys(
+    reader: RefineryReader, part: int, *, derive_missing: bool = False
+) -> tuple[U64, U64, U64, U64, I64]:
+    """The diff keys of one part's live rows, in ``part_table`` order: the two halves of the id
+    fingerprint, the content prefix, the index fingerprint (0: none) and the position in the part file.
+    ``derive_missing``: see :meth:`KeyIndex.build`."""
+    table, pos = reader.part_table(part, DIFF_COLUMNS)
+    a, b = id_keys(cast(list[str], table.column("doc_id").to_pylist()))
+    c = content_keys(cast(list[str], table.column("content_hash").to_pylist()))
+    fp = index_keys(table)
+    if derive_missing and len(fp) and not fp.all():
+        fp = np.where(fp != 0, fp, derived_index_keys(reader, part))
+    return a, b, c, fp, pos
+
+
 @dataclass(frozen=True, slots=True)
 class KeyIndex:
     """Live documents of one generation, sorted by id fingerprint."""
@@ -121,7 +150,16 @@ class KeyIndex:
         derive_missing: bool = False,
     ) -> KeyIndex:
         """``derive_missing``: compute the fingerprints of parts written without them (a read of their
-        title, lang, aliases and meta columns), instead of leaving them unknown."""
+        title, lang, aliases and meta columns), instead of leaving them unknown.
+
+        In memory, 121 bytes a document at the peak: a generation of a million documents or more is
+        checked against the memory ceiling first (:class:`~wsp_core.memory.MemoryCeilingError`)."""
+        docs = len(reader)
+        if docs >= KEY_INDEX_CHECK_DOCS:
+            require_memory(
+                KEY_INDEX_PEAK_BYTES * docs,
+                f"the in-memory key index of {reader.source_id}/{reader.generation_id} ({docs:,} documents)",
+            )
         k1s: list[U64] = []
         k2s: list[U64] = []
         cs: list[U64] = []
@@ -129,14 +167,10 @@ class KeyIndex:
         parts: list[npt.NDArray[np.uint32]] = []
         poss: list[npt.NDArray[np.uint32]] = []
         for part in range(reader.n_parts):
-            table, pos = reader.part_table(part, DIFF_COLUMNS)
-            a, b = id_keys(cast(list[str], table.column("doc_id").to_pylist()))
+            a, b, c, fp, pos = part_keys(reader, part, derive_missing=derive_missing)
             k1s.append(a)
             k2s.append(b)
-            cs.append(content_keys(cast(list[str], table.column("content_hash").to_pylist())))
-            fp = index_keys(table)
-            if derive_missing and len(fp) and not fp.all():
-                fp = np.where(fp != 0, fp, derived_index_keys(reader, part))
+            cs.append(c)
             fps.append(fp if fp.any() else None)
             parts.append(np.full(len(a), part, np.uint32))
             poss.append(pos.astype(np.uint32))
@@ -181,6 +215,19 @@ class KeyIndex:
             if len(sub):
                 out[i] = int(lo[i] + sub[0])
         return out
+
+
+def unchanged(old: KeyIndex, found: I64, content: U64, fp: U64) -> npt.NDArray[np.bool_]:
+    """Which queried rows the old generation holds unchanged: ``found`` is :meth:`KeyIndex.find` of
+    the rows, ``content`` and ``fp`` their content prefixes and index fingerprints (0: none). The
+    content matches, and the index fingerprints match or one side has none."""
+    hit = found >= 0
+    same = np.zeros(len(found), np.bool_)
+    same[hit] = old.content[found[hit]] == content[hit]
+    new_fp = fp[hit]
+    old_fp = old.fingerprints(found[hit])
+    same[hit] &= (new_fp == 0) | (old_fp == 0) | (new_fp == old_fp)
+    return same
 
 
 @dataclass(slots=True)
@@ -237,12 +284,7 @@ def part_delta(
     q1, q2 = id_keys(ids)
     found = old.find(q1, q2)
     hit = found >= 0
-    same = np.zeros(len(ids), np.bool_)
-    same[hit] = old.content[found[hit]] == content_keys(hashes)[hit]
-    new_fp = index_keys(table)[hit]
-    old_fp = old.fingerprints(found[hit])
-    same[hit] &= (new_fp == 0) | (old_fp == 0) | (new_fp == old_fp)
-    changed = np.flatnonzero(~same)
+    changed = np.flatnonzero(~unchanged(old, found, content_keys(hashes), index_keys(table)))
     records: list[ChangeRecord] = []
     gen = new.generation_id
     for i in changed.tolist():

@@ -54,7 +54,13 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from wsp_core.ids import DocId, content_hash
-from wsp_core.memory import drop_file_cache
+from wsp_core.memory import (
+    CEILING_CHECK_ENV,
+    MemoryCeilingError,
+    drop_file_cache,
+    memory_ceiling,
+    require_memory,
+)
 from wsp_core.model import BYLINE_META, SEARCH_CHARS_META, ChangeRecord, DocRecord
 from wsp_core.nasretry import is_blip, is_transient, retrying
 from wsp_core.versions import version_key
@@ -135,6 +141,13 @@ _SET_NUMBER = re.compile(r"\.set(\d+)$")
 
 DEFAULT_ROW_GROUP_ROWS = 256
 DEFAULT_DOCS_PER_FILE = 50_000
+# What :meth:`RefineryWriter.close` needs per document beyond the 20 bytes of id rows the writer holds
+# by then (measured 2026-11-27 on 2 M and 6 M synthetic rows: the rows joined, sorted and copied), and
+# the document count from which it asks the memory ceiling first. Not an upper bound: a generation with
+# many ids written twice needs more (:func:`_duplicates_mask` reads those ids into Python objects).
+SEAL_HELD_BYTES = 20
+SEAL_EXTRA_BYTES = 46
+SEAL_CHECK_DOCS = 1_000_000
 DEFAULT_BUFFER_CHARS = 64_000_000
 """Flush a part file once this much text is buffered, whatever the document count: 50,000 Gutenberg
 books are ~20 GB of text (~77 GB of Python objects at flush), 50,000 Wikipedia articles ~0.2 GB."""
@@ -460,6 +473,7 @@ class RefineryWriter:
         self._links = 0
         self._idx_h: list[npt.NDArray[np.uint64]] = []
         self._idx_loc: list[npt.NDArray[np.uint32]] = []
+        self._seal_asked = 0  # millions of documents at which the seal was last checked against the ceiling
         self._closed = False
 
     def __enter__(self) -> Self:
@@ -561,11 +575,40 @@ class RefineryWriter:
         self._docs += len(self._buf)
         self._parts += 1
         self._buf.clear()
+        if self._docs // SEAL_CHECK_DOCS > self._seal_asked:
+            self._seal_asked = self._docs // SEAL_CHECK_DOCS
+            self._check_seal_fits()
+
+    def _check_seal_fits(self) -> None:
+        """Stop a refine as soon as its seal cannot fit under the memory ceiling even alone: the id
+        rows of the documents written so far, joined and sorted (:meth:`close`), against the whole
+        ceiling, whatever else is in use now (a worker pool is gone by the seal). The refine would
+        otherwise run to its last document and stand still there (open-library, 2026-11-16)."""
+        if os.environ.get(CEILING_CHECK_ENV, "").strip().lower() in ("off", "0", "no"):
+            return
+        ceiling = memory_ceiling()
+        need = (SEAL_HELD_BYTES + SEAL_EXTRA_BYTES) * self._docs
+        if ceiling is not None and need > ceiling[2]:
+            name, kind, limit, _ = ceiling
+            raise MemoryCeilingError(
+                f"sealing {self.source_id}/{self.generation_id} needs about {need / 2**20:,.0f} MiB for the "
+                f"id index of the {self._docs:,} documents written so far, but {name} has {kind}="
+                f"{limit / 2**20:,.0f} MiB: the refine would stand still at that ceiling at its end, with no "
+                f"error. Raise the ceiling of {name} and run again; {CEILING_CHECK_ENV}=off skips this check"
+            )
 
     def close(self) -> WriteStats:
         if self._closed:
             return WriteStats(self._docs, self._parts, self._bytes)
         self._flush()
+        rows = sum(len(a) for a in self._idx_h)
+        if rows >= SEAL_CHECK_DOCS:
+            # The id index of every document is joined and sorted in memory here, at the very end: under
+            # a ceiling too low for it the refine did not fail, it stood still (open-library, 2026-11-16).
+            require_memory(
+                SEAL_EXTRA_BYTES * rows,
+                f"sealing {self.source_id}/{self.generation_id} (the id index of {rows:,} documents)",
+            )
         h = np.concatenate(self._idx_h) if self._idx_h else np.empty(0, np.uint64)
         loc = np.concatenate(self._idx_loc) if self._idx_loc else np.empty((0, 3), np.uint32)
         order = np.argsort(h, kind="stable")
@@ -1309,7 +1352,7 @@ class RefineryReader:
 
 
 def diff_generations(old: RefineryReader | None, new: RefineryReader) -> Iterator[ChangeRecord]:
-    """Change records turning ``old`` into ``new``: streamed, ~32 bytes of memory per old document
+    """Change records turning ``old`` into ``new``: streamed, 121 bytes of memory per old document at the peak
     (see :mod:`wsp_index.delta`). Renames are not detected here."""
     from wsp_index.delta import diff
 

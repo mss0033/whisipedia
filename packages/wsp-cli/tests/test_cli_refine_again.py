@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import os
 from collections.abc import Callable, Generator, Iterator
 from dataclasses import replace
 from pathlib import Path
@@ -202,6 +203,76 @@ def test_an_interrupted_refine_again_resumes_from_the_same_base(tmp_path: Path) 
         assert report.upserted == 1
         assert len([p for p in (source_dir / REPLACED_DIR).iterdir() if p.is_dir()]) == 1
         assert [h.doc_id for h in ix.index.search("moon")] == [make_doc_id(SID, "tides")]
+    finally:
+        ix.close()
+
+
+class Profiles(Adapter):
+    """Also reads a profile page, until the junk rule leaves it out (``full``)."""
+
+    def documents(self, ctx: Any, generation_path: Path) -> Iterator[DocRecord]:
+        yield from super().documents(ctx, generation_path)
+        if not self.full:
+            yield DocRecord(
+                make_doc_id(SID, "users/1"), SID, "users/1", "Alex", "en", "CC0-1.0", "A profile.",
+                content_hash=content_hash("A profile."),
+            )  # fmt: skip
+
+
+def test_a_large_copy_is_diffed_on_the_local_disk_and_a_killed_diff_resumes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Plan E, 2026-11-27: the diff of a large copy (here: any) is in files under ``work/_diff``. Killed
+    in it, the refine-again resumes from the same base, and the files the kill left are gone at the end."""
+    import wsp_index.diskdiff as diskdiff
+    import wsp_index.sync as sync
+
+    used: list[Path] = []
+    real_plan = diskdiff.build_plan
+
+    def spy(old: Any, new: Any, work_dir: Path, **kw: Any) -> Any:
+        used.append(work_dir)
+        return real_plan(old, new, work_dir, **kw)
+
+    def every_copy_is_large() -> None:
+        monkeypatch.setattr(sync, "DISK_DIFF_DOCS", 0)
+        monkeypatch.setattr(sync, "build_plan", spy)
+
+    every_copy_is_large()
+    adapter = Profiles()
+    ix = indexer(tmp_path, adapter)
+    diff_dir = tmp_path / "index" / "work" / "_diff"
+    source_dir = tmp_path / "index" / "refinery" / SID
+    profile = make_doc_id(SID, "users/1")
+    try:
+        ix.build([SID])
+        assert used == []  # a first load has nothing to diff from
+        assert ix.index.present([profile]) == {profile}
+        adapter.full = True
+
+        def killed(self: TantivyIndex, doc_ids: Any) -> int:
+            raise RuntimeError("killed")
+
+        monkeypatch.setattr(TantivyIndex, "delete", killed)  # in the removals, the changed part published
+
+        def killed_close(plan: diskdiff.DiffPlan) -> None:
+            os.close(vars(plan)["_lock_fd"])  # a kill: the files stay, the lock dies
+
+        monkeypatch.setattr(diskdiff.DiffPlan, "close", killed_close)
+        with pytest.raises(RuntimeError, match="killed"):
+            ix.refine_again(SID)
+        assert (source_dir / REPLACED_DIR / PENDING_FILE).is_file()
+        assert len(list((diff_dir / SID).iterdir())) > 1
+        monkeypatch.undo()
+        every_copy_is_large()
+        report = ix.refine_again(SID)
+        assert (report.upserted, report.deleted) == (1, 1)
+        assert used == [diff_dir, diff_dir]
+        assert list(diff_dir.iterdir()) == []
+        assert not (source_dir / REPLACED_DIR / PENDING_FILE).exists()
+        assert [h.doc_id for h in ix.index.search("moon")] == [make_doc_id(SID, "tides")]
+        assert ix.index.present([profile]) == set()
+        assert ix.index.num_docs == 2
     finally:
         ix.close()
 

@@ -12,6 +12,8 @@ Layout under ``index.root`` (local disk only, ADR-0002)::
     catalog/<source_id>.json                portal/directory/random data (wsp_index.catalog)
     work/<source_id>/<generation_id>/       redirects.sqlite (aliases), adapter scratch
     work/_rank/                             edge list while ``rank`` runs (deleted afterwards)
+    work/_diff/<source_id>/                 key files while a large generation is diffed (wsp_index.diskdiff;
+                                            deleted afterwards, a killed run's at the next index run)
 
 Every step is resumable: a refined generation is sealed by ``_SUCCESS.json`` and skipped next time
 (an unsealed one is rebuilt from scratch); indexing diffs the last indexed generation against the
@@ -105,6 +107,7 @@ STATE_FILE = "index-state.json"
 CATALOG_DOMAIN = "catalog"  # registry domain of catalogue sources (records about books, not their text)
 REPLACED_DIR = "_replaced"  # <refinery>/<source>/_replaced/: refined copies a refine-again replaced
 PENDING_FILE = "PENDING"  # in REPLACED_DIR: the replaced copy a refine-again still diffs from
+DIFF_DIR = "_diff"  # <index>/work/_diff/<source>: the diff's files for a large copy (wsp_index.diskdiff)
 STAGING_DIR = "_staging"  # <refinery>/<source>/_staging/<gid>: a refine-again waiting for its swap
 
 
@@ -537,7 +540,17 @@ class Indexer:
         # them, so a title it repaired reaches the index (2026-11-06: 739 Encyclopédie de
         # l'environnement titles did not). Only here: the nightly diff of a new generation from an old
         # one without them compares content alone, not reading every title of the library.
-        stats = refresh(self.index, self.feed, old, new, progress=self._say, derive_old=since is not None)
+        # A large copy is diffed in files under the local work directory, not in memory: Stack Exchange's
+        # 46.9 M documents needed 7.2 GB for it under a 4 GB ceiling (plan E, 2026-11-27).
+        stats = refresh(
+            self.index,
+            self.feed,
+            old,
+            new,
+            progress=self._say,
+            derive_old=since is not None,
+            work_dir=self.work / DIFF_DIR,
+        )
         if any(_has_rows(p) for p in self._redirect_tables(spec.id, (generation_id, *alias_generations))):
             # Its redirects join the trie at the next due rebuild (within a day), not at once: a full
             # scan per Kiwix release (they all carry redirects) took 1.5 h each (review 2026-10-14).
