@@ -623,3 +623,31 @@ describe('wide tables at phone width (views-documents-mobile-overflow)', () => {
     expect(named.hasAttribute('aria-label')).toBe(false);
   });
 });
+
+describe('file names an archived page writes', () => {
+  const page = { sourceId: 'site', nativeId: 'page', links: [] };
+  it('a link with a stray "%" is a download, and the page is still drawn', () => {
+    // decodeURIComponent throws on "%zz": one such link stopped the whole page (2026-11-27 fuzz).
+    expect(resolveHref('/v1/assets/site/1/%zz', page)).toEqual({
+      kind: 'download',
+      path: '/v1/assets/site/1/%zz',
+      name: '%zz',
+      view: false,
+    });
+    const { fragment } = sanitizeDocumentHtml(
+      '<p>before</p><a href="/v1/assets/site/1/50%.mp3">x</a><p>after</p>',
+      page,
+    );
+    expect(fragment.textContent).toBe('beforexafter');
+    expect(fragment.querySelector('a')?.getAttribute('download')).toBe('50%.mp3');
+  });
+  it('a name cannot reorder itself on screen or carry control characters', () => {
+    const target = resolveHref('/v1/assets/site/1/%E2%80%AEgpj.exe', page);
+    expect(target).toMatchObject({ kind: 'download', name: 'gpj.exe', view: false });
+    const { media } = sanitizeDocumentHtml(
+      '<audio src="/v1/assets/site/1/a%E2%80%AE3pm%0A%00.exe"></audio>',
+      page,
+    );
+    expect(media[0]?.name).toBe('a3pm.exe');
+  });
+});

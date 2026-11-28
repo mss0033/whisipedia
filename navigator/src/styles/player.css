@@ -397,15 +397,18 @@
 .pm-mute[aria-pressed="true"] {
   box-shadow: var(--bevel-in);
 }
+/* The sliders are filled in the chrome's own text colour, not --accent: the accent is chosen against
+   the page and the fields, and on dark chrome it stood about 2:1 from the player (3:1 is the least a
+   control may have, WCAG 1.4.11). The text colour is by its nature legible on the chrome in every palette. */
 .pm-seek {
   flex: 1 1 8rem;
   min-width: 6rem;
-  accent-color: var(--accent);
+  accent-color: var(--chrome-fg);
 }
 .pm-volume {
   flex: 0 1 5rem;
   min-width: 3rem;
-  accent-color: var(--accent);
+  accent-color: var(--chrome-fg);
 }
 .pm-time {
   font-variant-numeric: tabular-nums;

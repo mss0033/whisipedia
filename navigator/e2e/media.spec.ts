@@ -248,6 +248,22 @@ test.describe('recordings that do not play', () => {
   });
 });
 
+/** WCAG contrast ratio of two computed `rgb()`/`rgba()` colours (opaque ones). */
+function contrast(a: string, b: string): number {
+  const lum = (colour: string) => {
+    const parts = /^rgba?\((\d+), (\d+), (\d+)(?:, ([\d.]+))?\)$/.exec(colour);
+    if (!parts || (parts[4] !== undefined && Number(parts[4]) !== 1))
+      throw new Error(`not an opaque rgb colour: ${colour}`);
+    const [r, g, bl] = [parts[1], parts[2], parts[3]].map((v) => {
+      const c = Number(v) / 255;
+      return c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
+    }) as [number, number, number];
+    return 0.2126 * r + 0.7152 * g + 0.0722 * bl;
+  };
+  const [hi, lo] = [lum(a), lum(b)].sort((x, y) => y - x) as [number, number];
+  return (hi + 0.05) / (lo + 0.05);
+}
+
 const PALETTES = [
   { name: 'light', prefs: { theme: 'navigator96', scheme: 'light' } },
   { name: 'dark', prefs: { theme: 'navigator96', scheme: 'dark' } },
@@ -296,8 +312,15 @@ for (const palette of PALETTES) {
           save: getComputedStyle(box.querySelector('a.pm-save')!).color,
           cues: cues ? getComputedStyle(cues).backgroundColor : null,
           cuesFg: cues ? getComputedStyle(cues).color : null,
+          sliders: [...box.querySelectorAll('input[type="range"]')].map(
+            (el) => getComputedStyle(el).accentColor,
+          ),
         };
       });
+      // The sliders' fill against the player it sits on: 3:1 at least (WCAG 1.4.11). On dark chrome
+      // the accent was about 2:1.
+      expect(got.sliders.length).toBe(2);
+      for (const fill of got.sliders) expect(contrast(fill, got.bg)).toBeGreaterThanOrEqual(3);
       expect(got.bg).toBe(got.want.bg);
       expect(got.fg).toBe(got.want.fg);
       expect(got.button).toBe(got.want.fg);

@@ -132,6 +132,25 @@ export function geoAddress(uri: string): string | null {
 }
 
 /** Resolve one href from a document into the offline web. */
+// Control characters and the marks that reorder text (U+202E turns "gpj.exe" into "exe.jpg" on
+// screen): never part of a file name shown to a person or offered to save under.
+const NAME_NOISE = /[\p{Cc}\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/gu;
+
+/**
+ * A path segment as a person reads it: percent-decoded when it decodes (a stray "%" is kept as
+ * written: `decodeURIComponent` throws on "%zz", and one such link in an archived page stopped the
+ * whole page from being drawn), without control or text-reordering characters.
+ */
+export function decodedName(segment: string): string {
+  let name = segment;
+  try {
+    name = decodeURIComponent(segment);
+  } catch {
+    // a stray "%": the name as written
+  }
+  return name.replace(NAME_NOISE, '').trim();
+}
+
 export function resolveHref(rawHref: string, ctx: LinkContext): LinkTarget {
   const href = rawHref.trim();
   if (!href || NOWHERE.test(href)) return { kind: 'none' };
@@ -141,7 +160,7 @@ export function resolveHref(rawHref: string, ctx: LinkContext): LinkTarget {
     // asset URL. A picture or a PDF opens to look at; anything else is saved.
     const path = allowedImagePath(href);
     if (!path) return missing(href, ctx);
-    const name = decodeURIComponent(path.split('?')[0]!.split('/').pop() ?? '') || 'download';
+    const name = decodedName(path.split('?')[0]!.split('/').pop() ?? '') || 'download';
     return { kind: 'download', path, name, view: VIEWABLE.test(name) };
   }
 
@@ -692,13 +711,7 @@ const MEDIA_TYPE_RE =
 
 /** The file name at the end of an asset path, as a person would read it. */
 export function assetName(path: string): string {
-  const last = path.split('?')[0]!.split('/').pop() ?? '';
-  let name = last;
-  try {
-    name = decodeURIComponent(last);
-  } catch {
-    // a stray "%": the name as written
-  }
+  const name = decodedName(path.split('?')[0]!.split('/').pop() ?? '');
   // An entry named for its query string ("song.mp3?_=1", WordPress players) is still song.mp3.
   return name.split('?')[0]!.trim() || 'recording';
 }
