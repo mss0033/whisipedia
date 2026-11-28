@@ -40,6 +40,7 @@ from wsp_api.files import files_router
 from wsp_api.maps import maps_router
 from wsp_api.offload import RETRY_AFTER
 from wsp_api.pages import rendered_text
+from wsp_api.ranges import NEVER_COMPRESSED
 from wsp_api.routing import RawSegmentRouting
 from wsp_api.schemas import (
     API_VERSION,
@@ -202,6 +203,9 @@ def create_app(services: Services, settings: ApiSettings | None = None) -> FastA
             "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
             "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
             "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+            # Files read out of an archive in slices (recordings, films, compressed files): zlib gains
+            # nothing on them, and a compressed body has no length for a player to seek by.
+            *NEVER_COMPRESSED,
         ),
     )
     app.add_middleware(RawSegmentRouting)

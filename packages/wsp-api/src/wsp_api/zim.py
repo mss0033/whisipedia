@@ -41,6 +41,7 @@ from wsp_api.pdftext import pdf_text
 from wsp_api.seams import VaultView, full_generation
 from wsp_api.zimread import (
     EntryData,
+    EntryStat,
     InProcessZimReader,
     Want,
     ZimError,
@@ -870,6 +871,30 @@ class ZimAssetStore:
         if data is None or data.content is None or html_as_image(data.content, data.mimetype):
             return None
         return Asset(content=decoded(data.content, data.mimetype), mimetype=data.mimetype)
+
+    def stat(self, source_id: str, generation_id: str, path: str) -> tuple[str, EntryStat] | None:
+        """``(archive file, what the entry is)`` for a file a page links to, without reading it;
+        ``None`` where there is none (or the read failed: logged for the operator)."""
+        where = self._locate(source_id, generation_id, path)
+        if where is None:
+            return None
+        try:
+            found = self.reader.stat(where[0], where[1])
+        except ZimUnavailable:
+            raise
+        except ZimError:
+            log.warning("ZIM read failed: %s %s", where[0], where[1], exc_info=True)
+            return None
+        return None if found is None else (where[0], found)
+
+    def read_range(self, file: str, entry: EntryStat, start: int, length: int) -> bytes:
+        """Exactly ``length`` bytes (at most ``zimread.RANGE_CHUNK``) of an entry :meth:`stat` found,
+        from ``start``. :class:`ZimError` if they cannot be had: the caller has promised them."""
+        data = self.reader.read_range(file, entry.path, start, length)
+        if data is None or len(data) != length:
+            got = "nothing" if data is None else f"{len(data)} bytes"
+            raise ZimError(f"asked {length} bytes at {start} of {entry.path}, got {got}")
+        return data
 
     def close(self) -> None:
         self.reader.close()

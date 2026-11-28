@@ -14,7 +14,7 @@ from libzim.writer import (  # pyright: ignore[reportMissingModuleSource]
 
 
 class _Item(Item):
-    def __init__(self, path: str, mimetype: str, content: str) -> None:
+    def __init__(self, path: str, mimetype: str, content: str | bytes) -> None:
         super().__init__()
         self._path, self._mimetype, self._content = path, mimetype, content
 
@@ -37,7 +37,7 @@ class _Item(Item):
 def write_zim(
     path: Path,
     name: str,
-    items: Sequence[tuple[str, str, str]],
+    items: Sequence[tuple[str, str, str | bytes]],
     redirects: Sequence[tuple[str, str]] = (),
     metadata: Mapping[str, str] | None = None,
 ) -> Path:

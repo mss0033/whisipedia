@@ -25,6 +25,7 @@ _STATUS_CODES = {
     405: "method_not_allowed",
     406: "not_acceptable",
     415: "unsupported_media_type",
+    416: "range_not_satisfiable",
     422: "invalid_request",
     500: "internal_error",
     501: "not_implemented",

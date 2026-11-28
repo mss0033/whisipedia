@@ -22,7 +22,7 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Protocol
 
-from libzim.reader import Archive, Entry
+from libzim.reader import Archive, Entry, Item
 
 from wsp_core.listing import BOT_WALL_MAX_BYTES, DEFAULT_RULE, JunkRule, is_bot_wall_page
 
@@ -30,6 +30,13 @@ MAX_REDIRECTS = 5
 # Bytes an entry may have to be sent whole (Want.ANY): a file a page links to is read into memory and
 # passed between processes, so a film in a video archive is left out (found, without content).
 MAX_SEND_BYTES = 256 * 1024 * 1024
+# Bytes one ranged read answers at most (:func:`read_slice`): what a worker holds and sends over its pipe
+# per call, whatever the entry's size. The same ceiling applies to an entry read in slices as to one
+# sent whole: libzim maps the *whole* entry with MAP_POPULATE on every ``Item.content``, holding the
+# GIL, so the first (cold) slice of an entry reads all of it from the NAS before answering and freezes
+# every other thread of its worker meanwhile (measured 2026-11-27: 1.0 s per 100 MB; a warm call costs
+# 5 ms for 148 MB and no anonymous memory). At 256 MiB that is under three seconds, once.
+RANGE_CHUNK = 1024 * 1024
 ZIM_DATE_RE = re.compile(r"_(\d{4}-\d{2})[a-z]?\.zim$")  # "_2026-07", "_2026-07a" (a re-release)
 
 
@@ -54,6 +61,17 @@ class EntryData:
         return self.mimetype.startswith("text/html")
 
 
+@dataclass(frozen=True, slots=True)
+class EntryStat:
+    """What an entry is, without its bytes: ``path`` after redirects, its size, and the archive's own
+    identity (its UUID: a validator made from it changes when the archive does)."""
+
+    path: str
+    mimetype: str
+    size: int
+    archive: str
+
+
 class ZimError(RuntimeError):
     """A ZIM read could not be done (the archive is unreadable, or the reader is unavailable)."""
 
@@ -65,6 +83,14 @@ class ZimUnavailable(ZimError):  # noqa: N818 - "unavailable" reads better than 
 class ZimReader(Protocol):
     def read(self, file: str, path: str, want: Want) -> EntryData | None:
         """The entry at ``path`` (``""``: the main page) of ``file``, following redirects."""
+        ...
+
+    def stat(self, file: str, path: str) -> EntryStat | None:
+        """Type, size and archive identity of the entry at ``path`` (:func:`stat_entry`); no bytes read."""
+        ...
+
+    def read_range(self, file: str, path: str, start: int, length: int) -> bytes | None:
+        """At most :data:`RANGE_CHUNK` bytes of the entry from ``start`` (:func:`read_slice`)."""
         ...
 
     def book_name(self, file: str) -> str:
@@ -105,8 +131,9 @@ def book_name_of(archive: Archive, path: Path | str) -> str:
     return file_book_name(path)
 
 
-def read_entry(archive: Archive, path: str, want: Want) -> EntryData | None:
-    """``path`` (or the main entry for ``""``) with redirects followed; ``None`` if absent or a loop."""
+def _item_of(archive: Archive, path: str) -> tuple[str, Item] | None:
+    """``(path served, item)`` for ``path`` (the main entry for ``""``) with redirects followed;
+    ``None`` if absent or a loop."""
     entry: Entry
     if not path:
         if not archive.has_main_entry:
@@ -120,13 +147,57 @@ def read_entry(archive: Archive, path: str, want: Want) -> EntryData | None:
         if entry.is_redirect:
             entry = entry.get_redirect_entry()
             continue
-        item = entry.get_item()
-        mimetype = str(item.mimetype)
-        send = want is Want.ANY or (want is Want.HTML and mimetype.startswith("text/html"))
-        if send and item.size > MAX_SEND_BYTES:
-            send = False
-        return EntryData(entry.path, mimetype, bytes(item.content) if send else None)
+        return entry.path, entry.get_item()
     return None
+
+
+def read_entry(archive: Archive, path: str, want: Want) -> EntryData | None:
+    """``path`` (or the main entry for ``""``) with redirects followed; ``None`` if absent or a loop."""
+    found = _item_of(archive, path)
+    if found is None:
+        return None
+    served, item = found
+    mimetype = str(item.mimetype)
+    send = want is Want.ANY or (want is Want.HTML and mimetype.startswith("text/html"))
+    if send and item.size > MAX_SEND_BYTES:
+        send = False
+    return EntryData(served, mimetype, bytes(item.content) if send else None)
+
+
+def stat_entry(archive: Archive, path: str) -> EntryStat | None:
+    """Type and size of the entry at ``path`` (redirects followed) and the archive's UUID; ``None`` if
+    absent. Reads the entry's directory record only, never its bytes."""
+    found = _item_of(archive, path)
+    if found is None:
+        return None
+    served, item = found
+    return EntryStat(served, str(item.mimetype), int(item.size), str(archive.uuid))
+
+
+def read_slice(archive: Archive, path: str, start: int, length: int) -> bytes | None:
+    """Bytes ``start`` to ``start + length`` of the entry at ``path``, at most :data:`RANGE_CHUNK` of
+    them and none past its end (``b""`` from the end on). ``None`` if the entry is absent or larger
+    than :data:`MAX_SEND_BYTES` (see :data:`RANGE_CHUNK` for why the ceiling holds for slices too).
+
+    The slice is copied out of libzim's view of the entry, which is released before returning: the
+    caller holds ``length`` bytes, never the entry."""
+    if start < 0 or length < 0:
+        raise ValueError("a slice starts at or after 0 and has a length")
+    found = _item_of(archive, path)
+    if found is None:
+        return None
+    item = found[1]
+    size = int(item.size)
+    if size > MAX_SEND_BYTES:
+        return None
+    end = min(size, start + min(length, RANGE_CHUNK))
+    if start >= end:
+        return b""
+    view = item.content
+    try:
+        return bytes(view[start:end])
+    finally:
+        view.release()
 
 
 def site_of(archive: Archive, path: Path | str) -> tuple[str, str] | None:
@@ -257,6 +328,12 @@ class InProcessZimReader:
 
     def read(self, file: str, path: str, want: Want) -> EntryData | None:
         return read_entry(self._cache.get(file), path, want)
+
+    def stat(self, file: str, path: str) -> EntryStat | None:
+        return stat_entry(self._cache.get(file), path)
+
+    def read_range(self, file: str, path: str, start: int, length: int) -> bytes | None:
+        return read_slice(self._cache.get(file), path, start, length)
 
     def book_name(self, file: str) -> str:
         # Not cached: a bundle has hundreds of books and only their names are needed here.

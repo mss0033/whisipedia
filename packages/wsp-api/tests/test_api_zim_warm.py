@@ -21,6 +21,12 @@ class _Reader:
     def read(self, file: str, path: str, want: Want) -> EntryData | None:
         return None
 
+    def stat(self, file: str, path: str) -> None:
+        return None
+
+    def read_range(self, file: str, path: str, start: int, length: int) -> None:
+        return None
+
     def book_name(self, file: str) -> str:
         return Path(file).stem
 

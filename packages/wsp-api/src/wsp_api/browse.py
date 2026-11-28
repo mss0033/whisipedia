@@ -3,19 +3,37 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import ipaddress
+import logging
 import random
 import secrets
-from collections.abc import Callable, Sequence
+from collections.abc import AsyncIterator, Callable, Sequence
 from datetime import UTC, date, datetime
 from typing import Annotated
 from urllib.parse import quote
 
 from fastapi import APIRouter, Query, Request, Response
+from fastapi.responses import StreamingResponse
 
 from wsp_api import sites
 from wsp_api.addresses import address_of, resolve
-from wsp_api.errors import ApiError, errors
+from wsp_api.errors import ApiError, error_response, errors
+from wsp_api.offload import RETRY_AFTER
+from wsp_api.ranges import (
+    Unsatisfiable,
+    disposition,
+    etag_of,
+    if_range_holds,
+    is_byte_range,
+    is_code,
+    is_plain,
+    is_sliced,
+    kind_of,
+    none_match,
+    parse_range,
+    sent_type,
+)
 from wsp_api.schemas import (
     Change,
     DirectoryCategory,
@@ -34,10 +52,12 @@ from wsp_api.schemas import (
     SourceInfo,
 )
 from wsp_api.views import Library
-from wsp_api.zimread import ZimUnavailable
+from wsp_api.zimread import MAX_SEND_BYTES, RANGE_CHUNK, EntryStat, ZimError, ZimUnavailable
 from wsp_core.ids import DocId, parse_doc_id
 from wsp_core.model import ChangeKind, ChangeRecord, Gap, SourceSpec
 from wsp_core.ports import PortalSource
+
+log = logging.getLogger(__name__)
 
 RANDOM_DRAWS = 20  # catalog picks until one is a document by the library's rule (Library.junk)
 LINK_CHECK_SECONDS = 5.0  # a page's link check answers within this, with what it has checked
@@ -57,25 +77,19 @@ SERVED_MIMETYPES = frozenset(
     }
 )
 # Shown by the browser too, not saved: a PDF the archive holds (FAS's military-medicine handbooks, a
-# song's lyrics and score) opened in the Navigator's PDF frame, under the policy a stored original's
-# PDF has (security.asset_csp); every "view" was a download to the Downloads folder (2026-11-05 deep dive).
-INLINE_MIMETYPES = frozenset({"application/pdf"})
-# A page, a script or a stylesheet is never an asset: the API serves pages through the page route, and
-# code from an upstream container must not run (or style) at our origin. Every other type a page links
-# to (htmlrewrite.FILES: PDFs, EPUBs, sheet music, recordings, data) is sent as a download.
-REFUSED_MIMETYPES = frozenset(
-    {
-        "text/html",
-        "application/xhtml+xml",
-        "text/css",
-        "text/javascript",
-        "application/javascript",
-        "application/x-javascript",
-        "application/ecmascript",
-        "text/ecmascript",
-        "application/wasm",
-    }
-)
+# song's lyrics and score) opened in the Navigator's PDF view, under the policy a stored original's
+# PDF has (security.asset_csp); every "view" was a download to the Downloads folder (2026-11-05 deep
+# dive). So are the recordings and films a browser plays (ranges.INLINE_MEDIA), for the players in a
+# page. A page, a script or a stylesheet is never an asset (ranges.is_code): the API serves pages
+# through the page route, and code from an upstream container must not run (or style) at our origin.
+# Every other type a page links to (htmlrewrite.FILES: EPUBs, sheet music, data) is sent as a download.
+#
+# Recordings, films, PDFs and compressed files (ranges.is_sliced) are read from the archive in slices
+# and sent as they are read, with ``Range``: a request holds one slice. At most this many slices are
+# being read at once, so a film playing in three tabs leaves the ZIM workers and the ``nas`` pool to
+# the pages; a read waits this long for its turn.
+MAX_RANGE_READS = 2
+RANGE_READ_WAIT = 20.0
 _BLURB = 280
 
 
@@ -325,38 +339,177 @@ def browse_router(lib: Library) -> APIRouter:
 
     # --- Assets ---------------------------------------------------------------------------------
 
+    range_reads = asyncio.Semaphore(MAX_RANGE_READS)
+
+    async def read_slice(file: str, entry: EntryStat, start: int, length: int) -> bytes:
+        """``length`` bytes (at most one chunk) of an entry, when one of the few read turns is free.
+
+        The turn is given back when the read itself ends, not when this request stops waiting for
+        it: a reader who hangs up (or a read that times out) leaves a thread in the archive, and
+        giving the turn back then let six such threads run against two turns (2026-11-27 review)."""
+        zim = lib.zim
+        assert zim is not None
+        try:
+            await asyncio.wait_for(range_reads.acquire(), RANGE_READ_WAIT)
+        except TimeoutError:
+            raise ApiError(
+                503, "busy", "too many files are being read; try again shortly", retry_after=RETRY_AFTER
+            ) from None
+        loop = asyncio.get_running_loop()
+        state = {"started": False, "released": False}
+
+        def release() -> None:  # on the event loop only
+            if not state["released"]:
+                state["released"] = True
+                range_reads.release()
+
+        def work() -> bytes:
+            state["started"] = True
+            try:
+                return zim.read_range(file, entry, start, length)
+            finally:
+                with contextlib.suppress(RuntimeError):  # the loop is gone: so is the semaphore
+                    loop.call_soon_threadsafe(release)
+
+        try:
+            return await lib.nas.run(work)
+        finally:
+            if not state["started"]:  # shed, or cancelled while it waited for a thread: it never runs
+                release()
+
+    async def slices(file: str, entry: EntryStat, first: bytes, start: int, end: int) -> AsyncIterator[bytes]:
+        """``first`` (already read: a failure before it is an error answer), then the rest up to
+        ``end``, one chunk at a time and only as fast as the reader takes them."""
+        yield first
+        at = start + len(first)
+        while at < end:
+            try:
+                block = await read_slice(file, entry, at, min(RANGE_CHUNK, end - at))
+            except (ApiError, ZimError) as exc:  # the answer has begun: break it off, the player asks again
+                log.warning("asset %s broke off at byte %d: %s", entry.path, at, exc)
+                raise
+            at += len(block)
+            yield block
+
+    async def sliced(request: Request, kind: str, name: str, file: str, entry: EntryStat) -> Response:
+        """A recording, film, PDF or compressed file: ``Range``, validators, ``HEAD``."""
+        if entry.size > MAX_SEND_BYTES:
+            # Each slice costs libzim a pass over the whole entry (zimread.RANGE_CHUNK), so the size
+            # an archive file may have to be sent at all holds here too.
+            raise ApiError(
+                404,
+                "asset_too_large",
+                f"{name} is {entry.size} bytes: larger than this server reads out of an archive",
+            )
+        etag = etag_of(entry.archive, entry.path, entry.size)
+        headers = {
+            "Cache-Control": "public, max-age=31536000, immutable",
+            "ETag": etag,
+            "Accept-Ranges": "bytes",
+            "Content-Disposition": f"{disposition(kind)}; filename*=UTF-8''{name}",
+        }
+        media_type = sent_type(kind)
+        if none_match(request.headers.get("if-none-match"), etag):
+            # With its type: the policy a PDF is framed under is chosen by it (security.asset_csp).
+            return Response(status_code=304, media_type=media_type, headers=headers)
+        start, length, status = 0, entry.size, 200
+        # A range is for GET (RFC 9110 14.2), in bytes: HEAD and other units are answered whole.
+        asked = request.headers.get("range") if request.method == "GET" else None
+        if asked is not None and not is_byte_range(asked):
+            asked = None
+        if asked is not None and if_range_holds(request.headers.get("if-range"), etag):
+            try:
+                start, length = parse_range(asked, entry.size)
+            except Unsatisfiable:
+                refused = error_response(
+                    416, "range_not_satisfiable", f"one byte range within {entry.size} bytes, please"
+                )
+                # Not the file's year-long cache header: a cache keyed by the address alone would
+                # answer everyone with this refusal.
+                refused.headers.update(
+                    {
+                        "Cache-Control": "no-store",
+                        "Accept-Ranges": "bytes",
+                        "Content-Range": f"bytes */{entry.size}",
+                    }
+                )
+                return refused
+            status = 206
+            headers["Content-Range"] = f"bytes {start}-{start + length - 1}/{entry.size}"
+        headers["Content-Length"] = str(length)
+        if request.method == "HEAD" or length == 0:
+            return Response(status_code=status, media_type=media_type, headers=headers)
+        try:
+            first = await read_slice(file, entry, start, min(RANGE_CHUNK, length))
+        except ZimUnavailable:
+            raise
+        except ZimError as exc:  # the archive refused the read (the NAS having a moment): try again
+            log.warning("asset %s could not be read: %s", entry.path, exc)
+            raise ApiError(
+                503, "zim_unavailable", "the archive did not answer; try again", retry_after=RETRY_AFTER
+            ) from None
+        return StreamingResponse(
+            slices(file, entry, first, start, start + length),
+            status_code=status,
+            media_type=media_type,
+            headers=headers,
+        )
+
+    @r.head("/assets/{source_id}/{generation_id}/{path:path}", include_in_schema=False)
     @r.get(
         "/assets/{source_id}/{generation_id}/{path:path}",
         tags=["navigator"],
         response_class=Response,
         responses={
             200: {
-                "description": "The image or PDF, with a long-lived cache header (generations are "
-                "immutable); any other file a page links to (EPUB, a recording, sheet music) is sent as "
-                "an attachment. Pages, scripts and stylesheets are never served here.",
+                "description": "The image, PDF, recording or film, with a long-lived cache header "
+                "(generations are immutable); any other file a page links to (EPUB, sheet music) is "
+                "sent as an attachment. Recordings, films, PDFs and compressed files answer `Range` "
+                "(one range, at most 8 MiB a response) and carry an `ETag`. Pages, scripts and "
+                "stylesheets are never served here.",
                 "content": {
                     "image/*": {"schema": {"type": "string", "format": "binary"}},
+                    "audio/*": {"schema": {"type": "string", "format": "binary"}},
+                    "video/*": {"schema": {"type": "string", "format": "binary"}},
                     "application/epub+zip": {"schema": {"type": "string", "format": "binary"}},
                     "application/pdf": {"schema": {"type": "string", "format": "binary"}},
                 },
-            }
+            },
+            206: {"description": "The bytes asked for with `Range` (see `Content-Range`)."},
+            304: {"description": "`If-None-Match` named the file as it is."},
         }
-        | errors(404, 503),
+        | errors(404, 416, 503),
     )
-    async def asset(source_id: str, generation_id: str, path: str) -> Response:
+    async def asset(request: Request, source_id: str, generation_id: str, path: str) -> Response:
         lib.source(source_id)
+        gone = ApiError(404, "asset_not_found", f"no image or download at {source_id}/{generation_id}/{path}")
+        name = quote(path.rsplit("/", 1)[-1], safe="")
+        zim = lib.zim if lib.zim is lib.assets else None
+        if zim is not None:
+            # What it is, before any of it is read: a recording is never read whole.
+            where = await lib.nas.run(lambda: zim.stat(source_id, generation_id, path))
+            if where is None:
+                raise gone
+            kind = kind_of(where[1].mimetype)
+            if is_code(kind):
+                raise gone
+            if is_sliced(kind):
+                return await sliced(request, kind, name, *where)
         found = await lib.nas.run(lambda: lib.assets.asset(source_id, generation_id, path))
-        kind = found.mimetype.split(";")[0].strip() if found is not None else ""
-        if found is None or kind in REFUSED_MIMETYPES:
-            raise ApiError(
-                404, "asset_not_found", f"no image or download at {source_id}/{generation_id}/{path}"
-            )
+        kind = kind_of(found.mimetype) if found is not None else ""
+        if found is None or is_code(kind):
+            raise gone
         headers = {"Cache-Control": "public, max-age=31536000, immutable"}
+        # The type as the archive wrote it (its charset too) when that is a plain header value.
+        media_type = (
+            found.mimetype if sent_type(kind) == kind and is_plain(found.mimetype) else sent_type(kind)
+        )
         if kind not in SERVED_MIMETYPES:
-            name = quote(path.rsplit("/", 1)[-1], safe="")
-            how = "inline" if kind in INLINE_MIMETYPES else "attachment"  # inline keeps the name to save
-            headers["Content-Disposition"] = f"{how}; filename*=UTF-8''{name}"
-        return Response(content=found.content, media_type=found.mimetype, headers=headers)
+            headers["Content-Disposition"] = f"{disposition(kind)}; filename*=UTF-8''{name}"
+        if request.method == "HEAD":
+            headers["Content-Length"] = str(len(found.content))
+            return Response(media_type=media_type, headers=headers)
+        return Response(content=found.content, media_type=media_type, headers=headers)
 
     # --- Outside links ----------------------------------------------------------------------------
 

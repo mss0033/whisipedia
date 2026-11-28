@@ -39,7 +39,9 @@ from wsp_api.zimread import (
     page_count,
     random_article,
     read_entry,
+    read_slice,
     site_of,
+    stat_entry,
 )
 
 _PR_SET_DUMPABLE = 4
@@ -93,7 +95,9 @@ def _inline(fn: Callable[..., object], *args: object) -> object:
     return fn(*args)
 
 
-_ARCHIVE_OPS = frozenset({"read", "count", "random"})  # ops whose first argument is an archive to open
+_ARCHIVE_OPS = frozenset(
+    {"read", "stat", "range", "count", "random"}
+)  # ops whose first argument is an archive to open
 
 
 class _Server:
@@ -151,6 +155,12 @@ class _Server:
         if op == "read":
             file, path, want = (str(a) for a in args)
             return read_entry(self.cache.get(file), path, Want(want))
+        if op == "stat":
+            file, path = (str(a) for a in args)
+            return stat_entry(self.cache.get(file), path)
+        if op == "range":  # one slice of an entry, at most zimread.RANGE_CHUNK bytes
+            file, path, start, length = (str(a) for a in args)
+            return read_slice(self.cache.get(file), path, int(start), int(length))
         if op == "book":
             file = str(args[0])
             return book_name_of(open_archive(file), file)  # not cached: bundles have hundreds of books

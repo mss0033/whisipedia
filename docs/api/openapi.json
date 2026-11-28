@@ -3368,9 +3368,21 @@
         ],
         "responses": {
           "200": {
-            "description": "The image or PDF, with a long-lived cache header (generations are immutable); any other file a page links to (EPUB, a recording, sheet music) is sent as an attachment. Pages, scripts and stylesheets are never served here.",
+            "description": "The image, PDF, recording or film, with a long-lived cache header (generations are immutable); any other file a page links to (EPUB, sheet music) is sent as an attachment. Recordings, films, PDFs and compressed files answer `Range` (one range, at most 8 MiB a response) and carry an `ETag`. Pages, scripts and stylesheets are never served here.",
             "content": {
               "image/*": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              },
+              "audio/*": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              },
+              "video/*": {
                 "schema": {
                   "type": "string",
                   "format": "binary"
@@ -3400,8 +3412,24 @@
               }
             }
           },
+          "206": {
+            "description": "The bytes asked for with `Range` (see `Content-Range`)."
+          },
+          "304": {
+            "description": "`If-None-Match` named the file as it is."
+          },
           "404": {
             "description": "not_found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "416": {
+            "description": "range_not_satisfiable",
             "content": {
               "application/json": {
                 "schema": {

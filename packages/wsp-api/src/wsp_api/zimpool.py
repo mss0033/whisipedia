@@ -33,7 +33,7 @@ from dataclasses import dataclass
 from multiprocessing.connection import Connection
 from typing import cast
 
-from wsp_api.zimread import EntryData, Want, ZimError, ZimUnavailable
+from wsp_api.zimread import EntryData, EntryStat, Want, ZimError, ZimUnavailable
 
 log = logging.getLogger(__name__)
 
@@ -240,6 +240,12 @@ class ZimProcessPool:
 
     def read(self, file: str, path: str, want: Want) -> EntryData | None:
         return cast(EntryData | None, self.call("read", (file, path, want.value), file))
+
+    def stat(self, file: str, path: str) -> EntryStat | None:
+        return cast(EntryStat | None, self.call("stat", (file, path), file))
+
+    def read_range(self, file: str, path: str, start: int, length: int) -> bytes | None:
+        return cast(bytes | None, self.call("range", (file, path, str(start), str(length)), file))
 
     def random(self, file: str, skip: str | None = None) -> tuple[str, str] | None:
         args = (file, str(time.monotonic_ns()))  # the source's own pattern rides along when it has one
