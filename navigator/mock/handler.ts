@@ -17,6 +17,7 @@ import type {
 } from '../src/api/types.ts';
 import { DESCRIPTIONS, DIRECTORY, DOCS, type FixtureDoc, GENERATION, SOURCES } from './data.ts';
 import { nearby, places, tilesets } from './maps.ts';
+import { READER_DOCS } from './reader-docs.ts';
 
 type Response<K extends keyof Routes> = Routes[K]['response'];
 
@@ -29,7 +30,8 @@ export type MockResult =
 const API_VERSION = '1.1.0';
 const docId = (d: FixtureDoc) => `wsp:${d.source_id}/${d.native_id}`;
 const address = (d: FixtureDoc) => `wsp://${d.source_id}/${d.native_id}`;
-const byId = new Map(DOCS.map((d) => [docId(d), d]));
+// The reader's line-structured documents answer by address only (mock/reader-docs.ts).
+const byId = new Map([...DOCS, ...READER_DOCS].map((d) => [docId(d), d]));
 const sourceName = (id: string) => SOURCES.find((s) => s.id === id)?.name ?? id;
 const err = (status: number, code: string, message: string): MockResult => ({
   status,

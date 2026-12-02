@@ -609,6 +609,57 @@
   text-indent: 1.5em;
   margin: 0.5em 0;
 }
+/* A text whose lines are its structure (the document's `text_layout`, core/text.ts). Logical
+   properties throughout: a Persian or Hebrew poem hangs its long lines from the right. */
+.doc-verse .stanza {
+  margin: 0 0 1.1em;
+}
+.doc-verse .verse-line {
+  display: block;
+  white-space: pre-wrap; /* an indented line keeps its indent */
+  /* A line too long for the page wraps under itself, set in: never mistaken for a new line. */
+  padding-inline-start: 2em;
+  text-indent: -2em;
+}
+.doc-lines p.line {
+  text-indent: 0;
+  margin: 0.3em 0;
+}
+.doc-lines :is(p, ul, h2, h3).block-start {
+  margin-block-start: 1.1em;
+}
+.doc-lines h3 {
+  margin: 1.1em 0 0.3em;
+}
+.doc-lines ul {
+  margin: 0.3em 0;
+  padding-inline-start: 1.5em;
+}
+.doc-lines p.numbered {
+  padding-inline-start: 2.5em;
+  text-indent: -2.5em;
+}
+.doc-lines p.numbered.sub {
+  margin-inline-start: 2em;
+}
+.doc-lines .line-no {
+  display: inline-block;
+  min-inline-size: 2.25em; /* with the space after it, the hanging indent of its paragraph */
+  text-indent: 0;
+  color: var(--page-muted);
+}
+.doc-lines h3 .line-no {
+  min-inline-size: 0;
+  color: inherit;
+}
+.doc-code {
+  font-family: var(--mono-font);
+  font-size: 0.875rem;
+  line-height: 1.3;
+  margin: 0.8em 0;
+  padding: 0.5em 0.75em;
+  border: 1px solid var(--rule);
+}
 /* Crystal structures (pages/crystal.ts): the facts, the drawing of the cell, the CIF folded. */
 .crystal-facts th {
   text-align: left;

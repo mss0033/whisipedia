@@ -260,6 +260,9 @@ export function renderBody(
       ? renderCase(opinion)
       : renderPlainText(text, isPreformatted(doc), {
           autoDir: !rtl && isDefaultLanguage(doc.lang),
+          // How the source says its lines read (verse, or a unit per line): absent on a document an
+          // older API sent, which reads as wrapped prose, as before.
+          layout: doc.text_layout ?? 'wrapped',
         }),
   );
   if (doc.source_id === 'us-code') linkCodeSections(wrap, doc.doc_id, doc.links);
