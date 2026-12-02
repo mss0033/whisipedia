@@ -2,8 +2,9 @@
  * Documents whose lines are their structure (trawl 2026-11-10, F5-1), shaped as the library stores
  * them: copied 2026-11-28 from the refined text of the real documents (a Persian ghazal, an English
  * song as first refined and as a re-refine stores it, a Hebrew poem from a double-spaced dump, an
- * Act, a drug label, a health topic in Spanish), cut short. Served by address only: they are not in
- * the search, Random or What's New fixtures.
+ * Act, a drug label, a health topic in Spanish), cut short. Then the pages of the later reader
+ * batches, shaped like the API's answers for the real pages. Served by address only: none is in the
+ * search, Random or What's New fixtures.
  */
 import type { FixtureDoc } from './data.ts';
 
@@ -146,6 +147,51 @@ export const READER_DOCS: FixtureDoc[] = [
         revision: '1',
         timestamp: T,
         text: 'Terapia hormonal para la menopausia\n\nTambién llamado: THM, TRE, TRH, Terapia de reemplazo de estrógenos, Terapia de reemplazo hormonal\n\n¿Qué es la terapia hormonal para la menopausia?\nLa menopausia es la etapa en la vida de la mujer en la que ella deja de tener la menstruación. Es una parte normal del envejecimiento. Durante la menopausia, el cuerpo produce cantidades muy inferiores de las hormonas estrógeno y progesterona.\nLa terapia hormonal para la menopausia consiste en tomar estrógeno, con o sin progesterona (o una hormona similar llamada progestina). El objetivo es reemplazar algunas hormonas que el cuerpo ya no produce y ayudar a aliviar los síntomas menopáusicos.\n¿Qué trata la terapia hormonal para la menopausia?\nEn los años previos a la menopausia y durante ésta, los niveles de hormonas pueden subir y bajar. Estos cambios pueden causar síntomas en algunas mujeres que pueden ser leves y desaparecer por sí mismos. Para otras, los síntomas pueden ser más severos y afectan su vida cotidiana.\nLos niveles bajos de hormonas durante la menopausia pueden causar síntomas como:\nAcaloramientos repentinos\nSudores nocturnos\nCambios de humor\nResequedad vaginal\nDolor durante las relaciones sexuales\nLa terapia hormonal puede ayudar a aliviar estos síntomas y también podría ayudar a protegerle frente a la osteoporosis.\n¿Quién no debería recibir terapia hormonal para la menopausia?\nLa terapia hormonal no es la solución para todas las personas. Usted no debería recibir terapia hormonal si:\nEstá embarazada o piensa que puede estarlo\nTiene sangrado vaginal sin causa\nHa tenido ciertos tipos de cáncer\nHa tenido un accidente cerebrovascular o ataque cardíaco\nHa tenido coágulos de sangre\nTiene enfermedad hepática',
+      },
+    ],
+    links: [],
+    entities: [],
+  },
+  // --- F5-2: pages that write TeX between dollar signs, and one that names prices -----------------
+  // ProofWiki's Pythagoras's Theorem as the API sends it (2026-11-28 sample, cut down): the MathJax
+  // configuration with its Macros table is in the page, the formulas are bare text in <p> and <dd>.
+  {
+    source_id: 'kiwix-proofwiki-org-en-all',
+    native_id: "Pythagoras's_Theorem",
+    title: "Pythagoras's Theorem",
+    kind: 'papers',
+    lang: 'en',
+    license: 'CC-BY-SA-3.0',
+    url_native: "https://proofwiki.org/wiki/Pythagoras's_Theorem",
+    format: 'html',
+    math: 'dollars',
+    versions: [
+      {
+        revision: '1',
+        timestamp: T,
+        html: '<html><head><title>Pythagoras\'s Theorem</title>\n<script type="text/x-mathjax-config">\n\nMathJax.Ajax.config.path["Contrib"] = "./_mathjax_/MathJaxExtensions/legacy";\n\nMathJax.Hub.Config({\n    extensions: ["tex2jax.js"],\n    jax: ["input/TeX", "output/HTML-CSS"],\n    tex2jax: {\n        inlineMath: [ [\'$\',\'$\'], ["\\\\(","\\\\)"] ],\n        displayMath: [ [\'$$\',\'$$\'], ["\\\\[","\\\\]"] ],\n        processEscapes: false,\n        element: "content",\n        skipTags: ["script","noscript","style","textarea","code", "pre"]\n    },\n    TeX: {\n      extensions: [ "AMSmath.js", "AMSsymbols.js" ],\n      Macros: {\n        /* Wikipedia compatibility: these macros are used on Wikipedia */\n        empty: \'\\\\varnothing\',    /* ProofWiki preference for this symbol */\n        P: \'\\\\unicode{xb6}\',\n        Alpha: \'\\\\unicode{x391}\',\n        bsalpha: \'\\\\boldsymbol \\\\alpha\',\n        paren: [\'\\\\left ( {#1} \\\\right )\', 1],\n        ds: \'\\\\displaystyle\',\n        size: [\'\\\\left \\\\vert {#1} \\\\right \\\\vert\', 1],\n        R: \'\\\\mathbb R\'\n      }\n    }\n});\n</script>\n<script src="./_mathjax_/MathJax.js"></script></head>\n<body><div id="content"><h1 id="firstHeading">Pythagoras\'s Theorem</h1>\n<h2><span class="mw-headline" id="Theorem">Theorem</span></h2>\n<p>Let $\\triangle ABC$ be a <a href="./Definition:Right_Triangle" title="Definition:Right Triangle">right triangle</a> with $c$ as the <a href="./Definition:Hypotenuse" title="Definition:Hypotenuse">hypotenuse</a>.\n</p><p>Then:\n</p>\n<dl><dd>$a^2 + b^2 = c^2$</dd></dl>\n<h2><span class="mw-headline" id="Proof_1">Proof 1</span></h2>\n<p>Consider a <a href="./Definition:Square_(Geometry)" title="Definition:Square (Geometry)">square</a> of side $a + b$. Specifically, we can add up the $4$ triangles and the inner square:\n</p>\n<dl><dd>$\\ds \\paren {a + b}^2 = 4 \\paren {\\frac 1 2 a b} + c^2$</dd></dl>\n<p>and so, for all $a, b \\in \\R$ with $\\size a \\ne \\empty$, the result follows. In display form:</p>\n<p>$$\\sum_{k \\mathop = 1}^n k = \\frac {n \\paren {n + 1} } 2$$</p>\n<h2><span class="mw-headline" id="Historical_Note">Historical Note</span></h2>\n<p>A printed copy of the <i>Elements</i> costs $5 and $10 buys the bound edition; neither price is a formula. The symbol $\\P$ marks a paragraph, and <code>$a^2$</code> is how the page writes a square.\n</p>\n<pre>$a^2 + b^2$ is typed between dollar signs</pre>\n</div></body></html>',
+      },
+    ],
+    links: [],
+    entities: [],
+  },
+  // A money question from the same Stack Exchange source: no flag (its book is not a mathematical
+  // one), so its dollar signs are prices, even where two of them happen to enclose a letter.
+  {
+    source_id: 'stackexchange',
+    native_id:
+      'money.stackexchange.com_en_all/questions/78862/cost-of-carrying-precious-metals-in-portfolio',
+    title: 'Cost of carrying precious metals in portfolio',
+    kind: 'qa',
+    lang: 'en',
+    license: 'CC-BY-SA-4.0',
+    url_native: 'https://money.stackexchange.com/questions/78862',
+    format: 'html',
+    versions: [
+      {
+        revision: '1',
+        timestamp: T,
+        html: '<html><head><title>Cost of carrying precious metals in portfolio</title></head><body>\n<div id="question"><h1>Cost of carrying precious metals in portfolio</h1>\n<p>The website I was trying to buy from offered 0.01% monthly storage fee (min. $4 including insurance). To a retail investor that seems crazy high.</p>\n<p>That is .40%/yr. The $4 min changes the math, but once he\'s over $12K or so in value, his deal is better; for x between $a$ and $b$ nothing is typeset here.</p></div></body></html>',
       },
     ],
     links: [],

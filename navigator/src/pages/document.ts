@@ -211,6 +211,7 @@ export function renderBody(
       nativeId: doc.native_id,
       docId: doc.doc_id,
       links: doc.links,
+      dollars: doc.math === 'dollars',
     });
     // The page's own direction is the authority; else its language's, when that runs right to left.
     // Never "ltr" from a language tag: tags are often a source's default (core/dir.ts).
@@ -1546,7 +1547,10 @@ export async function render(ctx: PageContext): Promise<PageResult> {
   );
   if (route.at || route.diff) content.dataset.linksChecked = '1';
   else void markUncaptured(ctx, content, uncapturedNote);
-  if (doc.format === 'html' && doc.html && hasTex(doc.html)) typesetSoon(content);
+  // Formulas written as TeX: `\(…\)` on any page, `$…$` only where the document says its source
+  // writes them so (`math`); the page as stored is handed over for its own macros.
+  if (doc.format === 'html' && doc.html && hasTex(doc.html, doc.math))
+    typesetSoon(content, { dollars: doc.math === 'dollars', html: doc.html });
   replaceBrokenImages(content);
   watchTableScroll(content, ctx.life);
   pdfLinks(content, (path) => ctx.app.api.url(path), {

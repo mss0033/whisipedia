@@ -38,6 +38,8 @@ export interface LinkContext {
    * Until then the image stays and is drawn as ink.
    */
   mathSwap?: boolean | undefined;
+  /** The page writes TeX between dollar signs (the document's `math`): its braces are formulas'. */
+  dollars?: boolean | undefined;
 }
 
 const SCHEME_RE = /^([a-z][a-z0-9+.-]*):/i;
@@ -812,7 +814,13 @@ export function sanitizeDocumentHtml(
       if (child.nodeType === Node.TEXT_NODE) {
         const text = child.textContent ?? '';
         if (!inHeading) see(text);
-        const clean = inCode ? text : withoutTemplateLeftovers(text);
+        // TeX is not a wiki template: `2^{{{n}}}` keeps its braces (the typesetter reads this text
+        // next; with them gone the formula was a different formula).
+        const tex =
+          text.includes('\\(') ||
+          text.includes('\\[') ||
+          (ctx.dollars === true && text.includes('$'));
+        const clean = inCode || tex ? text : withoutTemplateLeftovers(text);
         if (clean !== text && !clean.trim()) emptied += 1;
         dest.appendChild(document.createTextNode(clean));
         continue;
