@@ -27,7 +27,8 @@ from typing import Any, TextIO
 from xml.sax.saxutils import escape
 
 from wsp_cli import bootstrap
-from wsp_orchestrator.alerts import Alert, AlertSink, Severity
+from wsp_orchestrator.alerts import Alert, AlertSink, Severity, ack_state
+from wsp_orchestrator.store import ALERT_ACK_MAX as ACK_MAX
 
 log = logging.getLogger("wsp.cli.notify")
 
@@ -279,4 +280,195 @@ def cmd_alerts_resolve(args: argparse.Namespace, out: TextIO) -> int:
         store.close()
     if resolved:
         out.write(f"{args.key}: resolved\n")
+    return 0
+
+
+def raised_at(alert: Mapping[str, Any]) -> datetime | None:
+    """When the alert was raised, or None for a row without a readable date."""
+    try:
+        when = datetime.fromisoformat(str(alert["raised_at"]).replace("Z", "+00:00"))
+    except (KeyError, ValueError):
+        return None
+    return when if when.tzinfo else when.replace(tzinfo=UTC)
+
+
+def age_days(alert: Mapping[str, Any], now: datetime) -> int:
+    """Whole days the alert has been open; 0 for a row without a readable date."""
+    when = raised_at(alert)
+    return max(0, (now - when).days) if when else 0
+
+
+def _selection(args: argparse.Namespace) -> tuple[str | None, str | None] | str:
+    """(key, prefix) of ``wsp alerts ack`` / ``unack``, or the reason it is refused."""
+    key, prefix = getattr(args, "key", None), getattr(args, "prefix", None)
+    if key is not None and prefix is not None:
+        return "give KEY or --prefix, not both"
+    if key is None and prefix is None:
+        return "give KEY or --prefix"
+    if not str(key if prefix is None else prefix).strip():
+        return "an empty key or prefix would match every alert"
+    if prefix is not None and prefix.find(":") < 1:
+        return (
+            f"--prefix {prefix!r} must name a whole kind of key, with its ':' (lane: or lane:lane-govinfo:)"
+        )
+    return key, prefix
+
+
+def _state_store(args: argparse.Namespace) -> Any:
+    """The orchestrator's state store for one short command, or None when there is no database."""
+    from wsp_orchestrator.store import StateStore
+
+    cfg = bootstrap.load(bootstrap.layout(args.config_dir))
+    state_db = Path(str(bootstrap.section(cfg, "orchestrator").get("state_db") or ""))
+    return StateStore(state_db, check_local=False) if state_db.is_file() else None
+
+
+def cmd_alerts_ack(args: argparse.Namespace, out: TextIO, *, now: datetime | None = None) -> int:
+    """``wsp alerts ack``: set open alerts aside until a date, with the reason. Never a critical one,
+    never for more than 90 days, and only as the alert reads now (``StateStore.ack_alerts``)."""
+    now = now or datetime.now(UTC)
+    chosen = _selection(args)
+    if isinstance(chosen, str):
+        out.write(f"alerts ack: {chosen}\n")
+        return 2
+    try:
+        day = datetime.strptime(str(args.until), "%Y-%m-%d").replace(tzinfo=UTC)
+    except ValueError:
+        out.write(f"alerts ack: --until {args.until!r} is not a date (YYYY-MM-DD)\n")
+        return 2
+    until = day + timedelta(hours=23, minutes=59, seconds=59)  # through the end of that day (UTC)
+    if until <= now:
+        out.write(f"alerts ack: --until {args.until} is in the past\n")
+        return 2
+    if until > now + ACK_MAX:
+        out.write(
+            f"alerts ack: --until is more than {ACK_MAX.days} days ahead; an acknowledgement is not a mute\n"
+        )
+        return 2
+    note = str(args.note or "").strip()
+    if not note:
+        out.write("alerts ack: --note must say why\n")
+        return 2
+    store = _state_store(args)
+    if store is None:
+        out.write("alerts: no orchestrator state DB; nothing acknowledged\n")
+        return 1
+    try:
+        key, prefix = chosen
+        keys = store.ack_alerts(key=key, prefix=prefix, until=until, note=note, now=now)
+        said = {str(r["key"]): r for r in store.open_alerts()}
+        critical = [
+            str(r["key"])
+            for r in store.open_alerts()
+            if r["severity"] == "critical"
+            and (r["key"] == key if prefix is None else str(r["key"]).startswith(prefix))
+        ]
+    finally:
+        store.close()
+    for name in keys:  # with what was acknowledged: the owner sets aside this text, not the key for good
+        text = " ".join(str(said[name]["message"]).split())[:100] if name in said else ""
+        out.write(f"{name}: acknowledged until {args.until} (UTC) as it reads now: {text}\n")
+    for name in critical:
+        out.write(f"{name}: critical, not acknowledged (a critical alert is resolved, not set aside)\n")
+    if not keys:
+        out.write("alerts ack: no open alert was acknowledged\n")
+        return 1
+    return 0
+
+
+def cmd_alerts_unack(args: argparse.Namespace, out: TextIO) -> int:
+    """``wsp alerts unack``: take an acknowledgement off."""
+    chosen = _selection(args)
+    if isinstance(chosen, str):
+        out.write(f"alerts unack: {chosen}\n")
+        return 2
+    store = _state_store(args)
+    if store is None:
+        out.write("alerts: no orchestrator state DB\n")
+        return 1
+    try:
+        keys = store.unack_alerts(key=chosen[0], prefix=chosen[1])
+    finally:
+        store.close()
+    for name in keys:
+        out.write(f"{name}: acknowledgement removed\n")
+    if not keys:
+        out.write("alerts unack: no acknowledged alert matched\n")
+        return 1
+    return 0
+
+
+ACK_SAID = {
+    "expired": "ack ended {until}",
+    "changed": "ack ended: the alert changed",
+    "critical": "ack void: critical",
+}
+
+
+def list_lines(
+    alerts: Sequence[Mapping[str, Any]], now: datetime, *, every: bool = False, older_than: int = 0
+) -> list[str]:
+    """``wsp alerts list``: the open alerts, oldest first, one line each with its age in days. An
+    acknowledged alert is left out unless ``every`` and counted in the last line; one whose
+    acknowledgement ended (its date, another text, a higher severity) is shown and says so."""
+    rows = [a for a in alerts if a.get("resolved_at") is None]
+    rows.sort(key=lambda a: (raised_at(a) or now, str(a.get("key", ""))))
+    lines: list[str] = []
+    hidden = 0
+    for a in rows:
+        days = age_days(a, now)
+        if days < older_than:
+            continue
+        state = ack_state(a, now)
+        until = str(a.get("acked_until") or "")[:10]
+        if state == "active":
+            if not every:
+                hidden += 1
+                continue
+            mark = f"  [ack until {until}: {a.get('ack_note') or ''}]"
+        elif state == "none":
+            mark = ""
+        else:
+            mark = f"  [{ACK_SAID[state].format(until=until)}]"
+        message = " ".join(str(a.get("message", "")).split())
+        lines.append(f"{days:>4} d  {a.get('severity', '?'):<8}  {a.get('key', '?')}{mark}  {message[:100]}")
+    if hidden:
+        lines.append(f"({hidden} acknowledged alert(s) not shown; --all shows them)")
+    return lines
+
+
+def cmd_alerts_list(args: argparse.Namespace, out: TextIO) -> int:
+    """``wsp alerts list``: every open alert by name and age (the digest names only a few)."""
+    store = _state_store(args)
+    if store is None:
+        out.write("alerts: no orchestrator state DB\n")
+        return 0
+    try:
+        rows: list[Mapping[str, Any]] = [
+            dict(r) for r in store.query("SELECT * FROM alerts WHERE resolved_at IS NULL")
+        ]
+    finally:
+        store.close()
+    now = datetime.now(UTC)
+    older = max(0, int(getattr(args, "older_than", 0) or 0))
+    if getattr(args, "json", False):
+        import json
+
+        rows = sorted(rows, key=lambda a: (raised_at(a) or now, str(a.get("key", ""))))
+        # Every open alert, the acknowledged ones too, each with its "ack" state: a reader of JSON
+        # filters for itself, and nothing is left out without a word.
+        shown = [
+            {**a, "age_days": age_days(a, now), "ack": ack_state(a, now)}
+            for a in rows
+            if age_days(a, now) >= older
+        ]
+        out.write(json.dumps(shown, indent=1, sort_keys=True) + "\n")
+        return 0
+    lines = list_lines(rows, now, every=bool(args.all), older_than=older)
+    for line in lines:
+        out.write(line + "\n")
+    if not lines:
+        out.write(
+            f"no open alert is {older} days old or more ({len(rows)} open)\n" if rows else "no open alerts\n"
+        )
     return 0

@@ -139,3 +139,171 @@ def test_an_open_alert_raised_again_takes_the_report_made_now(tmp_path: Path) ->
     assert not alerter.restate(Alert("lane:lane-tcp:b", Severity.WARNING, "x"))
     assert store.query("SELECT 1 FROM alerts WHERE key='lane:lane-tcp:b'") == []
     store.close()
+
+
+def test_the_ack_columns_are_added_once_to_an_old_database(tmp_path: Path) -> None:
+    """A database made before acknowledgements: its alerts table gets the four columns on the next
+    open, its rows stay, the schema version does not move (older code refuses a newer one)."""
+    path = tmp_path / "state.sqlite3"
+    StateStore(path, check_local=False).close()
+    db = sqlite3.connect(path)
+    db.executescript(
+        "DROP TABLE alerts;"
+        "CREATE TABLE alerts (key TEXT PRIMARY KEY, severity TEXT NOT NULL, message TEXT NOT NULL,"
+        " data_json TEXT NOT NULL, raised_at TEXT NOT NULL, resolved_at TEXT);"
+        f"INSERT INTO alerts VALUES ('trawl:frus', 'warning', 'timeout', '{{}}', '{TS}', NULL);"
+    )
+    version = db.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()[0]
+    db.commit()
+    db.close()
+    for _ in range(2):  # the second open finds them and adds nothing
+        store = StateStore(path, check_local=False)
+        columns = [str(r[1]) for r in store.query("PRAGMA table_info(alerts)")]
+        assert columns[6:] == ["acked_until", "ack_note", "ack_message", "ack_severity", "acked_at"]
+        [row] = store.open_alerts()
+        assert (row["key"], row["message"], row["acked_until"]) == ("trawl:frus", "timeout", None)
+        assert store.query("SELECT value FROM meta WHERE key='schema_version'")[0][0] == version
+        store.close()
+
+
+def test_an_acknowledgement_holds_only_for_the_alert_that_was_acknowledged(tmp_path: Path) -> None:
+    """The review's two holes: an acknowledged key raised again as critical kept its acknowledgement
+    (the upsert sets the severity and leaves the rest), and it kept it for 90 days whatever the alert
+    said next. Neither a critical nor another text nor a higher severity is ever "acknowledged"."""
+    import pytest
+
+    from wsp_orchestrator.alerts import ack_state, acknowledged
+
+    store = StateStore(tmp_path / "state.sqlite3", check_local=False)
+    t0 = datetime(2026, 11, 1, tzinfo=UTC)
+    until = t0 + timedelta(days=30)
+
+    def state(key: str, at: datetime = t0 + timedelta(days=1)) -> str:
+        [r] = store.query("SELECT * FROM alerts WHERE key=?", (key,))
+        assert acknowledged(dict(r), at) == (ack_state(dict(r), at) == "active")
+        return ack_state(dict(r), at)
+
+    for key, severity in (
+        ("trawl:a", "warning"),
+        ("trawl:b", "info"),
+        ("trawl:c", "critical"),
+        ("lane:x", "warning"),
+    ):
+        assert store.open_alert(key, severity, f"{key} failed", {}, t0)
+    assert state("trawl:a") == "none"
+    assert store.ack_alerts(key=None, prefix="trawl:", until=until, note="known", now=t0) == [
+        "trawl:a",
+        "trawl:b",
+    ]
+    assert [state(k) for k in ("trawl:a", "trawl:b", "trawl:c", "lane:x")] == [
+        "active",
+        "active",
+        "none",
+        "none",
+    ]
+    assert state("trawl:a", until + timedelta(seconds=1)) == "expired"
+
+    # A text that changes while the alert is open ends it.
+    assert store.ack_alerts(key="lane:x", prefix=None, until=until, note="known", now=t0) == ["lane:x"]
+    assert state("lane:x") == "active"
+    assert store.refresh_alert("lane:x", "lane:x failed 1,442 times", {})
+    assert state("lane:x") == "changed"
+    # ...and the same words again are what was acknowledged, again.
+    assert store.refresh_alert("lane:x", "lane:x failed", {})
+    assert state("lane:x") == "active"
+    # Resolved and raised again, the same report word for word: it came back, and that is news.
+    assert store.resolve_alert("trawl:a", t0 + timedelta(hours=1))
+    assert state("trawl:a") == "active", "a resolved row keeps it; nobody reads it while resolved"
+    assert store.open_alert("trawl:a", "warning", "trawl:a failed", {}, t0 + timedelta(hours=2))
+    assert state("trawl:a") == "changed"
+    # More severe than when it was acknowledged: info -> warning, and anything -> critical.
+    assert store.restate_alert("trawl:b", "warning", "trawl:b failed", {}, t0 + timedelta(hours=5)) == "info"
+    assert state("trawl:b") == "changed"
+    t6 = t0 + timedelta(hours=6)
+    assert store.ack_alerts(key="trawl:b", prefix=None, until=until, note="known", now=t6) == ["trawl:b"]
+    assert state("trawl:b") == "active"
+    assert store.restate_alert("trawl:b", "critical", "trawl:b failed", {}, t6 + timedelta(hours=1))
+    assert state("trawl:b") == "critical", "the same words, critical now: never hidden"
+    assert store.restate_alert(
+        "trawl:b", "warning", "trawl:b failed", {}, t6 + timedelta(hours=2), lower=True
+    )
+    assert state("trawl:b") == "changed", "it was critical since: not what was set aside"
+    # A critical alert cannot be acknowledged at all.
+    assert store.ack_alerts(key="trawl:c", prefix=None, until=until, note="known", now=t0) == []
+    assert state("trawl:c") == "none"
+    # The store itself refuses a longer run than 90 days, or one that is already over.
+    for bad in (t0 + timedelta(days=90, seconds=1), t0, t0 - timedelta(days=1)):
+        with pytest.raises(ValueError, match="90 days"):
+            store.ack_alerts(key="lane:x", prefix=None, until=bad, note="n", now=t0)
+    assert store.ack_alerts(key="lane:x", prefix=None, until=t0 + timedelta(days=90), note="n", now=t0)
+    assert state("lane:x", t0 + timedelta(days=89, hours=23)) == "active"
+    assert state("lane:x", t0 + timedelta(days=90)) == "expired"
+    # A row nobody can read is shown, not hidden.
+    odd = {
+        "severity": "warning",
+        "message": "m",
+        "ack_message": "m",
+        "ack_severity": "warning",
+        "acked_at": "2026-10-31T00:00:00.000000Z",
+        "raised_at": "2026-10-20T00:00:00.000000Z",
+    }
+    assert ack_state({**odd, "acked_until": "2026-12-01T00:00:00.000000Z"}, t0) == "active"
+    # No acknowledgement runs past 90 days, whoever wrote the row: not by a far date, not without
+    # the day it was made, not made "tomorrow".
+    assert ack_state({**odd, "acked_until": "2027-01-29T00:00:00.000001Z"}, t0) == "expired"
+    assert ack_state({**odd, "acked_until": "2026-12-01T00:00:00.000000Z", "acked_at": None}, t0) == "expired"
+    late = {**odd, "acked_at": "2026-11-02T00:00:00.000000Z"}
+    assert ack_state({**late, "acked_until": "2026-12-01T00:00:00.000000Z"}, t0) == "expired"
+    assert ack_state({**odd, "acked_until": "next week"}, t0) == "expired"
+    for raised in ("2026-10-31T00:00:00.000001Z", "some day", None):  # raised since, or nobody knows
+        assert (
+            ack_state({**odd, "acked_until": "2026-12-01T00:00:00.000000Z", "raised_at": raised}, t0)
+            == "changed"
+        )
+    assert (
+        ack_state({**odd, "acked_until": "2026-12-01T00:00:00.000000Z", "severity": "fatal"}, t0)
+        == "critical"
+    )
+    assert (
+        ack_state({**odd, "acked_until": "2026-12-01T00:00:00.000000Z", "ack_message": None}, t0) == "changed"
+    )
+    assert ack_state({"severity": "warning", "message": "m"}, t0) == "none", "a row without the columns"
+    store.close()
+
+
+def test_ack_and_unack_take_one_key_or_one_prefix_never_everything(tmp_path: Path) -> None:
+    import pytest
+
+    store = StateStore(tmp_path / "state.sqlite3", check_local=False)
+    t0 = datetime(2026, 11, 1, tzinfo=UTC)
+    until = t0 + timedelta(days=30)
+    for key in ("trawl:a", "trawl:b", "lane:x"):
+        assert store.open_alert(key, "warning", "m", {}, t0)
+    for key, prefix in (
+        (None, ""),
+        ("", None),
+        (None, None),
+        ("trawl:a", "trawl:"),
+        (None, "t"),  # one letter would take every kind that starts with it
+        (None, "trawl"),
+        (None, ":"),
+    ):
+        with pytest.raises(ValueError, match=r"key|prefix"):
+            store.ack_alerts(key=key, prefix=prefix, until=until, note="n", now=t0)
+        with pytest.raises(ValueError, match=r"key|prefix"):
+            store.unack_alerts(key=key, prefix=prefix)
+    assert store.query("SELECT 1 FROM alerts WHERE acked_until IS NOT NULL") == []
+    assert store.ack_alerts(key=None, prefix="trawl:", until=until, note="n", now=t0) == [
+        "trawl:a",
+        "trawl:b",
+    ]
+    assert store.ack_alerts(key="trawl", prefix=None, until=until, note="n", now=t0) == [], (
+        "a key is not a prefix"
+    )
+    assert store.resolve_alert("trawl:b", t0)
+    assert store.ack_alerts(key="trawl:b", prefix=None, until=until, note="n", now=t0) == [], (
+        "only an open alert"
+    )
+    assert store.unack_alerts(key=None, prefix="trawl:") == ["trawl:a", "trawl:b"]
+    assert store.unack_alerts(key=None, prefix="trawl:") == []
+    store.close()

@@ -5,11 +5,12 @@ from __future__ import annotations
 import logging
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
+from datetime import datetime
 from enum import StrEnum
-from typing import Protocol, runtime_checkable
+from typing import Any, Protocol, runtime_checkable
 
 from wsp_orchestrator.clock import Clock
-from wsp_orchestrator.store import SEVERITY_RANK, StateStore
+from wsp_orchestrator.store import ALERT_ACK_MAX, SEVERITY_RANK, StateStore, parse_ts
 
 log = logging.getLogger("wsp.orchestrator.alerts")
 
@@ -26,6 +27,55 @@ class Alert:
     severity: Severity
     message: str
     data: Mapping[str, object] = field(default_factory=dict[str, object])
+
+
+def ack_state(row: Mapping[str, Any], now: datetime) -> str:
+    """Where an alert row stands with the owner's acknowledgement (``wsp alerts ack``):
+
+    * ``"none"``: never acknowledged (or the row is from a database without the columns);
+    * ``"active"``: acknowledged, and it is still the alert that was acknowledged;
+    * ``"expired"``: the date has passed (or the row claims a longer run than ``ALERT_ACK_MAX``);
+    * ``"changed"``: it says something else now, or is more severe, than when it was acknowledged,
+      or it was raised after that (resolved and raised again: a condition that came back);
+    * ``"critical"``: it is critical. A critical alert is never set aside, whatever the row holds.
+
+    Only ``"active"`` takes an alert out of the counts. Every doubt (a date that does not parse, a
+    severity nobody knows, no stored text) reads as not acknowledged: the alert is shown."""
+    until_text = row.get("acked_until")
+    if not until_text:
+        return "none"
+    severity = str(row.get("severity") or "")
+    if severity not in SEVERITY_RANK or SEVERITY_RANK[severity] >= SEVERITY_RANK["critical"]:
+        return "critical"
+    was = str(row.get("ack_severity") or "")
+    if (
+        row.get("ack_message") is None
+        or str(row.get("message")) != str(row.get("ack_message"))
+        or was not in SEVERITY_RANK
+        or SEVERITY_RANK[severity] > SEVERITY_RANK[was]
+    ):
+        return "changed"
+    try:
+        until = parse_ts(str(until_text))
+        since = parse_ts(str(row.get("acked_at") or "")) if row.get("acked_at") else None
+    except ValueError:
+        return "expired"
+    if until is None or since is None or until - since > ALERT_ACK_MAX or since > now:
+        return "expired"  # no date it was made, or a longer run than any acknowledgement is given
+    try:
+        raised = parse_ts(str(row.get("raised_at") or "")) if row.get("raised_at") else None
+    except ValueError:
+        raised = None
+    if raised is None or raised > since:
+        # Raised (again, or more severe) after it was acknowledged: that is news, whatever it says.
+        # An alert that was fixed and comes back must not come back silent.
+        return "changed"
+    return "active" if until > now else "expired"
+
+
+def acknowledged(row: Mapping[str, Any], now: datetime) -> bool:
+    """True while the owner's acknowledgement of this alert holds (:func:`ack_state` is "active")."""
+    return ack_state(row, now) == "active"
 
 
 @runtime_checkable

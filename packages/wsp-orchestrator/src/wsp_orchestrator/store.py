@@ -14,7 +14,7 @@ import threading
 from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, cast
 
@@ -232,12 +232,46 @@ def migrate_v5(c: sqlite3.Connection) -> None:
     c.execute("UPDATE releases SET state_since=updated_at WHERE state_since IS NULL")
 
 
+ALERT_ACK_COLUMNS = (
+    ("acked_until", "TEXT"),  # the acknowledgement holds until then
+    ("ack_note", "TEXT"),  # why the owner set it aside
+    ("ack_message", "TEXT"),  # what the alert said when it was acknowledged
+    ("ack_severity", "TEXT"),  # ...and how severe it was
+    ("acked_at", "TEXT"),  # when: an acknowledgement never runs longer than ALERT_ACK_MAX from then
+)
+ALERT_ACK_MAX = timedelta(days=90)  # an acknowledgement is not a mute: it comes back to be looked at
+
+
+def migrate_alert_acks(c: sqlite3.Connection) -> None:
+    """Idempotent: the acknowledgement columns of ``alerts``. No schema version goes with them: older
+    code refuses a newer version, and lanes run the code they started with; every reader and writer
+    of ``alerts`` names its columns, so the old code is not disturbed by four it does not know."""
+    have = {str(r[1]) for r in c.execute("PRAGMA table_info(alerts)")}
+    for name, decl in ALERT_ACK_COLUMNS:
+        if name not in have:
+            c.execute(f"ALTER TABLE alerts ADD COLUMN {name} {decl}")
+
+
 def _dumps(value: object) -> str:
     return json.dumps(value, sort_keys=True, separators=(",", ":"), default=str)
 
 
 def _loads_obj(text: str | None) -> dict[str, Any] | None:
     return None if text is None else cast(dict[str, Any], json.loads(text))
+
+
+def alert_selection(key: str | None, prefix: str | None) -> dict[str, str | None]:
+    """The SQL parameters for one key or one key prefix. Exactly one of them, never an empty one (an
+    empty prefix is the start of every key), and a prefix names a whole kind at least: it holds the
+    ``:`` that ends the kind, so ``l`` cannot stand for every ``lane:*`` and ``lock-held:*`` at once.
+    (A NULL parameter matches no row.)"""
+    if (key is None) == (prefix is None):
+        raise ValueError("one of key and prefix, not both")
+    if not (key if prefix is None else prefix):
+        raise ValueError("an empty key or prefix would match every alert")
+    if prefix is not None and prefix.find(":") < 1:
+        raise ValueError("a prefix names a whole kind of key: it holds the ':' after the kind")
+    return {"key": key, "prefix": prefix}
 
 
 SEVERITY_RANK = {"info": 0, "warning": 1, "critical": 2}  # wsp_orchestrator.alerts.Severity, by weight
@@ -280,6 +314,7 @@ class StateStore:
                 # v2 -> v3 and v3 -> v4: new tables only (created above)
                 c.execute("UPDATE meta SET value=? WHERE key='schema_version'", (str(SCHEMA_VERSION),))
             migrate_v5(c)
+            migrate_alert_acks(c)
 
     def close(self) -> None:
         with self._lock:
@@ -596,6 +631,60 @@ class StateStore:
 
     def open_alerts(self) -> list[sqlite3.Row]:
         return self.query("SELECT * FROM alerts WHERE resolved_at IS NULL ORDER BY key")
+
+    def ack_alerts(
+        self, *, key: str | None, prefix: str | None, until: datetime, note: str, now: datetime
+    ) -> list[str]:
+        """Acknowledge open alerts until a date: one key, or every key that starts with ``prefix``.
+        Returns the keys acknowledged.
+
+        What is acknowledged is the alert as it reads now: its text and its severity are stored beside
+        the date, and :func:`wsp_orchestrator.alerts.acknowledged` holds only while both are the same
+        and the alert has not been raised since. So the acknowledgement ends by itself when the alert
+        says something else, weighs more, or is resolved and comes back.
+        A critical alert is never acknowledged: it is to be resolved. Nor is anything acknowledged for
+        longer than :data:`ALERT_ACK_MAX` from ``now``, whoever calls."""
+        chosen = alert_selection(key, prefix)
+        if not now < until <= now + ALERT_ACK_MAX:
+            raise ValueError(
+                f"an acknowledgement ends in the future, at most {ALERT_ACK_MAX.days} days ahead"
+            )
+        with self.tx() as c:
+            keys = [
+                str(r["key"])
+                for r in c.execute(
+                    "SELECT key FROM alerts WHERE resolved_at IS NULL AND severity<>'critical'"
+                    " AND (key=:key OR substr(key, 1, length(:prefix))=:prefix) ORDER BY key",
+                    chosen,
+                )
+            ]
+            c.execute(
+                "UPDATE alerts SET acked_until=:until, ack_note=:note, ack_message=message,"
+                " ack_severity=severity, acked_at=:now WHERE resolved_at IS NULL AND severity<>'critical'"
+                " AND (key=:key OR substr(key, 1, length(:prefix))=:prefix)",
+                {**chosen, "until": ts(until), "note": note, "now": ts(now)},
+            )
+            return keys
+
+    def unack_alerts(self, *, key: str | None, prefix: str | None) -> list[str]:
+        """Take the acknowledgement off (open or resolved alerts alike). Returns the keys changed."""
+        chosen = alert_selection(key, prefix)
+        with self.tx() as c:
+            keys = [
+                str(r["key"])
+                for r in c.execute(
+                    "SELECT key FROM alerts WHERE acked_until IS NOT NULL"
+                    " AND (key=:key OR substr(key, 1, length(:prefix))=:prefix) ORDER BY key",
+                    chosen,
+                )
+            ]
+            c.execute(
+                "UPDATE alerts SET acked_until=NULL, ack_note=NULL, ack_message=NULL, ack_severity=NULL,"
+                " acked_at=NULL"
+                " WHERE acked_until IS NOT NULL AND (key=:key OR substr(key, 1, length(:prefix))=:prefix)",
+                chosen,
+            )
+            return keys
 
     # --- source health -------------------------------------------------------------------------
 

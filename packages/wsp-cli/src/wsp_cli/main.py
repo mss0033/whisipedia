@@ -70,6 +70,24 @@ def _alerts_resolve(args: argparse.Namespace, out: TextIO) -> int:
     return cmd_alerts_resolve(args, out)
 
 
+def _alerts_ack(args: argparse.Namespace, out: TextIO) -> int:
+    from wsp_cli.notify import cmd_alerts_ack
+
+    return cmd_alerts_ack(args, out)
+
+
+def _alerts_unack(args: argparse.Namespace, out: TextIO) -> int:
+    from wsp_cli.notify import cmd_alerts_unack
+
+    return cmd_alerts_unack(args, out)
+
+
+def _alerts_list(args: argparse.Namespace, out: TextIO) -> int:
+    from wsp_cli.notify import cmd_alerts_list
+
+    return cmd_alerts_list(args, out)
+
+
 def _alerts_digest(args: argparse.Namespace, out: TextIO) -> int:
     from wsp_cli.notify import cmd_alerts_digest
 
@@ -439,6 +457,27 @@ def build_parser(argv: Sequence[str] | None = None) -> argparse.ArgumentParser:
     )
     s = add("resolve", _alerts_resolve, "Close an alert once its cause is gone.", al_sub)
     s.add_argument("--key", required=True)
+    s = add(
+        "ack",
+        _alerts_ack,
+        "Set a known alert aside until a date, with the reason (never a critical one).",
+        al_sub,
+    )
+    s.add_argument("key", nargs="?", default=None, metavar="KEY", help="the alert's key")
+    s.add_argument(
+        "--prefix", default=None, help="every open alert of a kind: its key starts with this (lane:)"
+    )
+    s.add_argument(
+        "--until", required=True, metavar="YYYY-MM-DD", help="through that day (UTC); at most 90 days ahead"
+    )
+    s.add_argument("--note", required=True, help="why it is set aside")
+    s = add("unack", _alerts_unack, "Take an acknowledgement off.", al_sub)
+    s.add_argument("key", nargs="?", default=None, metavar="KEY")
+    s.add_argument("--prefix", default=None)
+    s = add("list", _alerts_list, "Open alerts by name, oldest first, with their age.", al_sub)
+    s.add_argument("--all", action="store_true", help="acknowledged alerts too")
+    s.add_argument("--older-than", type=int, default=0, metavar="DAYS")
+    s.add_argument("--json", action="store_true", help="every open alert, each with its ack state")
     s = add(
         "digest",
         _alerts_digest,
