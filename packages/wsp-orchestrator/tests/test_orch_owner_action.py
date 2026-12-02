@@ -356,3 +356,31 @@ def test_an_acknowledgement_of_the_group_ends_when_a_source_joins(tmp_path: Path
             break
     assert alert(orch)["message"].endswith("Waiting: kiwix-a, kiwix-b.")
     assert ack_state(alert(orch), clock.now()) == "changed"
+
+
+def test_a_source_that_waits_for_another_cause_leaves_the_first_list(tmp_path: Path) -> None:
+    """Each cause has its own alert, and a source is on the list of what stops it now, not also on
+    the list of what stopped it last week (it stayed there for as long as it was scheduled)."""
+    clock = ManualClock(T0)
+    orch, world = build(tmp_path, clock, [make_spec("kiwix-a"), make_spec("kiwix-b")])
+    block(world, "kiwix-a", "kiwix-b")
+    orch.start()
+    orch.run_pending()
+    assert alert(orch)["message"].endswith("Waiting: kiwix-a, kiwix-b.")
+    by_hand = OwnerActionRequiredError(
+        "kiwix-b: the file is to be fetched by hand", cause="manual-file", standing="A file to fetch."
+    )
+    world.adapters["kiwix-b"].failures["discover"] = [by_hand] * 1000
+    a_day(orch, clock)
+    assert alert(orch)["message"].endswith("Waiting: kiwix-a.")
+    other = alert(orch, "owner-action:manual-file")
+    assert (
+        other["message"] == "1 source(s) wait for the owner (manual-file). A file to fetch. Waiting: kiwix-b."
+    )
+    assert world.sink.alert_keys().count("owner-action:manual-file") == 1, "a new cause is a new alert"
+    assert not [k for k in orch.alerter.open_keys() if k.startswith("job-dead:")]
+    # The last source of a cause that goes over to another one closes the first alert.
+    world.adapters["kiwix-a"].failures["discover"] = [by_hand] * 1000
+    a_day(orch, clock)
+    assert KEY not in orch.alerter.open_keys()
+    assert alert(orch, "owner-action:manual-file")["message"].endswith("Waiting: kiwix-a, kiwix-b.")

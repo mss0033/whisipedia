@@ -686,6 +686,11 @@ class Orchestrator:
         member = f"{job.kind.value}:{job.key}"
         fields = {"kind": job.kind.value, "key": job.key, "cause": exc.cause}
         with self._owner_lock:
+            # It waits for one thing at a time: what it died of now. Listed under another cause from
+            # an earlier day, it would stay there for as long as its source is in the schedule.
+            for other, listed in self._owner_waiting.items():
+                if other != key and listed.pop(member, None) is not None:
+                    self._owner_dirty.add(other)
             waiting = self._owner_waiting.setdefault(key, {})
             if member not in waiting or (exc.standing and self._owner_standing.get(key) != exc.standing):
                 self._owner_dirty.add(key)
