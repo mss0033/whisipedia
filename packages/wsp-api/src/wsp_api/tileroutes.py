@@ -16,7 +16,8 @@ What a request costs, in order, each step refusing before the next is paid for:
 3. The tile must exist in the sheet's pyramid (404 otherwise), which is known from the page's size:
    remembered per file, since opening a PDF reads all of it.
 4. A browser that holds the tile gets 304 from its ``ETag`` (the file's identity and the tile's
-   address) with nothing read.
+   address) with nothing read. A tile made before is read from the local cache
+   (:mod:`wsp_api.tilecache`: bounded, the least recently used sheet out first).
 5. Only then is a tile made, one at a time with a short queue behind: in a worker process with a
    memory limit when the server runs (:class:`wsp_api.tilepool.TileProcessPool`), on a thread of
    this process otherwise (:class:`InProcessRenderer`: tests, the CLI). Beyond the queue a request is
@@ -27,6 +28,7 @@ What a request costs, in order, each step refusing before the next is paid for:
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import os
 import time
@@ -45,6 +47,7 @@ from wsp_api.errors import ApiError, errors, storage_unavailable
 from wsp_api.offload import Offload
 from wsp_api.originals import FILES_PREFIX, is_map_sheet
 from wsp_api.schemas import DocKind, TilePyramid
+from wsp_api.tilecache import DerivedCache
 from wsp_api.tilepool import TileProcessPool
 from wsp_api.tilerender import (
     MAX_SOURCE_BYTES,
@@ -72,6 +75,8 @@ RENDER_TIMEOUT = 20.0
 # taken (MAX_SOURCE_BYTES) on a slow day needs longer than a tile may. A preview is an open and a
 # second or two of drawing: the same limit.
 INFO_TIMEOUT = 60.0
+CACHE_QUEUE = 64  # cache reads and writes waiting for the two threads that do them
+CACHE_TIMEOUT = 10.0
 TILE_CACHE_CONTROL = "private, max-age=604800"
 TILES_VERSION = 1  # part of every ETag: raise it when the same address would give other pixels
 
@@ -261,8 +266,23 @@ def add_tile_routes(
     locate: Callable[[str], tuple[DocRecord, Path]],
     preview_of: Callable[[Path, str], Awaitable[Path]],
     renderer: Renderer,
+    cache: DerivedCache,
 ) -> None:
     sheets = Sheets(lib, locate, renderer)
+    # Reading and writing the cache is local disk, a tile at a time, on two threads of its own:
+    # never a request thread, never the event loop.
+    cache_io = Offload(workers=2, queue=CACHE_QUEUE, timeout=CACHE_TIMEOUT, name="tile-cache")
+
+    async def kept(key: str, z: int, x: int, y: int) -> bytes | None:
+        try:
+            return await cache_io.run(lambda: cache.read_tile(key, z, x, y))
+        except ApiError:  # the cache is busy: the tile is made instead, behind the renderer's own queue
+            return None
+
+    async def keep(key: str, z: int, x: int, y: int, body: bytes) -> None:
+        # A tile that is not kept is made again next time: nobody's error.
+        with contextlib.suppress(ApiError):
+            await cache_io.run(lambda: cache.write_tile(key, z, x, y, body))
 
     @r.get(
         "/files/{doc_id}/tiles.json",
@@ -313,6 +333,10 @@ def add_tile_routes(
         headers = {"Cache-Control": TILE_CACHE_CONTROL, "ETag": etag}
         if _matches(request, etag):
             return Response(status_code=304, headers=headers)
+        column, row = int(x), int(y)
+        held = await kept(sheet.key, level, column, row)
+        if held is not None:
+            return Response(held, media_type="image/jpeg", headers=headers)
         width, height = sheet.pyramid.size(level)
         place = (width, height, box.left, box.top, box.width, box.height)
         if level < sheet.cut:
@@ -325,4 +349,5 @@ def add_tile_routes(
             raise ApiError(404, "no_tile", f"the tile could not be made: {exc}") from exc
         except SourceUnavailable:
             raise storage_unavailable() from None
+        await keep(sheet.key, level, column, row, body)
         return Response(body, media_type="image/jpeg", headers=headers)

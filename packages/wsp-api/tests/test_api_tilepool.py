@@ -19,7 +19,7 @@ from wsp_api.tilepool import TileProcessPool
 from wsp_api.tilerender import RenderFailed, TileJob
 
 MIB = 1024 * 1024
-RED, BLUE = (200, 40, 40), (40, 60, 200)
+RED, BLUE, GREEN = (200, 40, 40), (40, 60, 200), (40, 160, 40)
 
 
 def run[T](make: Callable[[], Awaitable[T]]) -> T:
@@ -36,9 +36,11 @@ def number(pool: TileProcessPool, op: str, *args: object, file: str = "test") ->
 
 @pytest.fixture
 def sheet(tmp_path: Path) -> Path:
-    """A real one-page PDF, 1000 by 800 points: red on the left half, blue on the right."""
+    """A real one-page PDF, 1000 by 800 points: red on the left half, blue on the right, green
+    across the bottom quarter."""
     img = Image.new("RGB", (1000, 800), RED)
     ImageDraw.Draw(img).rectangle((500, 0, 1000, 800), fill=BLUE)
+    ImageDraw.Draw(img).rectangle((0, 600, 1000, 800), fill=GREEN)  # the bottom quarter
     out = tmp_path / "sheet.pdf"
     img.save(out, resolution=72.0)
     return out
@@ -199,19 +201,25 @@ def test_the_worker_cannot_write_a_file(pool: TileProcessPool, tmp_path: Path) -
     assert number(pool, "ping") > 0  # refused, and still there
 
 
-def test_a_file_that_keeps_ending_the_worker_is_refused_for_a_while(sheet: Path) -> None:
+def test_a_file_that_keeps_ending_the_worker_is_refused_for_a_while(
+    sheet: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(tilepool, "RESTART_BURST", 100)  # the pause after many restarts is not this test's
     pool = TileProcessPool(queue=4, timeout=0.3, test_ops=True)
     try:
-        for i in range(tilepool.STRIKES):
+        kills = int(tilepool.STRIKES / tilepool.SLOW)  # running out of time counts half
+        for i in range(kills):
             with pytest.raises(ApiError):
                 run(lambda i=i: pool.call("_sleep", (30, i), "bad.pdf"))
-        assert pool.stats()["deaths"] == tilepool.STRIKES
+            if i == tilepool.STRIKES - 1:  # three of them are not enough: a slow share does that
+                assert number(pool, "ping", "not refused yet", file="bad.pdf") > 0
+        assert pool.stats()["deaths"] == kills
         began = time.monotonic()
         with pytest.raises(ApiError) as refused:
             run(lambda: pool.call("_sleep", (30, "again"), "bad.pdf"))
         assert time.monotonic() - began < 0.2  # refused without starting anything
         assert refused.value.status == 503
-        assert pool.stats()["deaths"] == tilepool.STRIKES
+        assert pool.stats()["deaths"] == kills
         assert run(lambda: pool.info(sheet, "k1")).pages == 1  # another file is served
     finally:
         pool.close()
@@ -293,7 +301,7 @@ def test_a_request_that_waited_behind_a_slow_open_gives_up_without_ending_the_wo
 
 
 def test_a_stuck_worker_is_ended_even_when_every_caller_is_refused_at_once() -> None:
-    pool = TileProcessPool(queue=1, timeout=0.3, test_ops=True)
+    pool = TileProcessPool(queue=1, timeout=1.5, test_ops=True)
     try:
         pid = number(pool, "ping")
 
@@ -306,7 +314,7 @@ def test_a_stuck_worker_is_ended_even_when_every_caller_is_refused_at_once() -> 
         with pytest.raises(ApiError) as full:  # the queue of one is held by the stuck request
             run(lambda: pool.call("ping", ("early",), "f"))
         assert full.value.code == "busy"
-        time.sleep(0.4)  # past the stuck request's own limit
+        time.sleep(1.7)  # past the stuck request's own limit
         assert number(pool, "ping", "late") != pid  # the next request found it stuck and replaced it
     finally:
         pool.close()
@@ -351,6 +359,12 @@ def test_a_preview_is_drawn_in_the_worker_in_bands(pool: TileProcessPool, sheet:
     assert preview.size == (2000, 1600)
     assert near(preview.getpixel((500, 800)), RED)
     assert near(preview.getpixel((1500, 800)), BLUE)
+    # Thirteen bands, drawn one by one, are one picture: down every row of a column the red turns
+    # green once, where the page does (y 600 of 800 points: row 1200), and no band is out of place.
+    rows = [near(preview.getpixel((500, y)), RED) for y in range(1600)]
+    assert rows == sorted(rows, reverse=True)
+    assert 1190 <= sum(rows) <= 1210
+    assert all(near(preview.getpixel((500, y)), GREEN) for y in range(1210, 1600))
     # The sheet stays open in the worker: the tile that follows does not read the file again.
     sheet.unlink()
     job = TileJob("pdf", str(sheet), 8000, 6400, 3584, 1024, 512, 512, "k1")
@@ -382,3 +396,30 @@ def test_a_worker_whose_api_is_gone_ends_by_itself_even_in_the_middle_of_a_reque
     while Path(f"/proc/{pid}").exists() and time.monotonic() < deadline:
         time.sleep(0.05)
     assert not Path(f"/proc/{pid}").exists()  # it was asleep in a request for a minute
+
+
+def test_a_worker_stuck_on_a_request_nobody_waits_for_is_ended_when_its_limit_is_up() -> None:
+    """The stuck request's own reader has a long limit; the one behind gives up early, when the
+    worker is not yet overdue. Nobody else comes: the pool must still end the worker in time."""
+    pool = TileProcessPool(queue=4, timeout=0.3, test_ops=True)
+    try:
+        pid = number(pool, "ping")
+
+        async def go() -> object:
+            stuck = asyncio.ensure_future(pool.call("_sleep", (60,), "stuck.pdf", timeout=1.5))
+            await asyncio.sleep(0.05)
+            with pytest.raises(ApiError, match="in time"):
+                await pool.call("ping", ("behind",), "other.pdf")  # gives up after 0.3 s
+            stuck.cancel()  # and the stuck one's reader leaves too
+            return None
+
+        run(go)
+        assert pool.stats()["deaths"] == 0  # not yet overdue when the last caller left
+        deadline = time.monotonic() + 10
+        while pool.stats()["deaths"] == 0 and time.monotonic() < deadline:
+            time.sleep(0.05)  # no request is made meanwhile
+        assert pool.stats()["deaths"] == 1
+        assert pool.stats()["pending"] == 0
+        assert number(pool, "ping", "after") != pid
+    finally:
+        pool.close()

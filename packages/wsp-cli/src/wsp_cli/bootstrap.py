@@ -167,6 +167,7 @@ def api_settings(cfg: Mapping[str, Any], lay: Layout, *, static_dir: Path | None
         snapshot_seconds=every,
         ops_seconds=every,
         cache_dir=api_cache_dir(cfg),
+        tile_cache_bytes=int(_number(api, "tile_cache_mb", 5120) * 1024 * 1024),
         gazetteer=gazetteer_file(cfg),
         weather=weather_dir(cfg),
     )
@@ -196,7 +197,8 @@ def serve_settings(cfg: Mapping[str, Any], lay: Layout, *, static_dir: Path | No
     ``nas_queue`` (32), ``nas_timeout_seconds`` (20), ``slow_request_seconds`` (2), ``cache_dir``
     (local disk), ``tile_workers`` (1: map-sheet tiles are made in a worker process; 0: in the server
     itself, which then has no memory limit on a hostile PDF), ``tile_memory_mb`` (1536: that worker's
-    limit)."""
+    limit). ``tile_cache_mb`` (5120: map previews and tiles kept under ``cache_dir``, the least
+    recently used out first) is read by the in-process CLI too, which shares the directory."""
     api = section(cfg, "api")
     base = api_settings(cfg, lay, static_dir=static_dir)
     return dataclasses.replace(

@@ -720,9 +720,101 @@ def test_no_bitmap_larger_than_a_tile_is_ever_made_of_a_pdf_not_even_for_its_pre
         assert near(rgb.getpixel((300, 1200)), QUARTERS["sw"])
         assert near(rgb.getpixel((1700, 1200)), QUARTERS["se"])
         # The bands meet: down one column that crosses eleven of them, the colour changes once.
-        column = [near(rgb.getpixel((300, y)), QUARTERS["nw"]) for y in range(20, 1440, 7)]
+        column = [near(rgb.getpixel((300, y)), QUARTERS["nw"]) for y in range(1467)]
         assert column == sorted(column, reverse=True)
+        assert 725 <= sum(column) <= 740  # at the page's middle (row 733), to within the scan's blur
     assert len(bitmaps) == 12  # 1467 rows in bands of 131
     assert picture(lab.client.get(url("sheet", "/tiles/0/0/0.jpg"))).size == (375, 275)
     assert picture(lab.client.get(url("sheet", "/tiles/5/0/0.jpg"))).size == (512, 512)
     assert max(w * h for w, h in bitmaps) <= 512 * 512
+
+
+# --- the cache ---
+
+
+def _cache_files(lab: Lab) -> list[Path]:
+    return sorted(f for f in (lab.tmp / "cache").rglob("*") if f.is_file())
+
+
+def test_a_tile_made_once_is_served_from_the_cache_without_being_made_again(
+    lab: Lab, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cut = lab.client.get(url("sheet", "/tiles/2/1/1.jpg"))
+    drawn = lab.client.get(url("sheet", "/tiles/5/11/8.jpg"))
+    assert (cut.status_code, drawn.status_code) == (200, 200)
+    kept = [f.relative_to(lab.tmp / "cache").parts for f in _cache_files(lab)]
+    tiles = [parts for parts in kept if parts[0] == "tiles"]
+    assert sorted(parts[-1] for parts in tiles) == ["2-1-1.jpg", "5-11-8.jpg"]
+    assert {parts[1] for parts in tiles} == {"v1"}
+    assert len({parts[3] for parts in tiles}) == 1  # one folder a sheet, named for the file
+    assert len([parts for parts in kept if parts[0] == "previews"]) == 1
+
+    def never(*_a: object, **_k: object) -> bytes:
+        raise AssertionError("a kept tile was made again")
+
+    monkeypatch.setattr(tileroutes, "render", never)
+    # A new server on the same cache (a restart): nothing is rendered, nothing but the cache read.
+    app = create_app(lab.services, ApiSettings(cache_dir=lab.tmp / "cache"))
+    with local_client(app) as c:
+        assert c.get(url("sheet", "/tiles/2/1/1.jpg")).content == cut.content
+        again = c.get(url("sheet", "/tiles/5/11/8.jpg"))
+        assert again.content == drawn.content
+        assert again.headers["etag"] == drawn.headers["etag"]
+        assert again.headers["cache-control"] == "private, max-age=604800"
+
+
+def test_the_cache_stays_within_its_bound_and_what_was_removed_is_made_again(
+    lab: Lab, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from wsp_api import tilecache
+
+    monkeypatch.setattr(tilecache, "PROTECTED", 0.0)  # nobody is reading: everything may go
+    bound = 300 * 1024
+    app = create_app(lab.services, ApiSettings(cache_dir=lab.tmp / "small", tile_cache_bytes=bound))
+    (lab.gen_dir / "second.pdf").write_bytes((lab.gen_dir / "sheet.pdf").read_bytes())
+    docs = lab.services.documents
+    assert isinstance(docs, InMemoryDocumentStore)
+    docs.put(GEN, rec(MAPS, "second", "file:" + GEN + "/upstream/second.pdf", "USGS another sheet"))
+    with local_client(app) as c:
+        first = c.get(url("sheet", "/tiles/0/0/0.jpg"))  # makes the sheet's preview and one tile
+        assert first.status_code == 200
+        for native in ("sheet", "second"):
+            for i in range(40):
+                assert c.get(url(native, f"/tiles/5/{i % 20}/{i // 20}.jpg")).status_code == 200
+        size = sum(f.stat().st_size for f in (lab.tmp / "small").rglob("*") if f.is_file())
+        assert size <= bound
+        # The first sheet's tiles went, all of them and its preview with them...
+        folders = [d for d in (lab.tmp / "small" / "tiles" / "v1").glob("*/*") if d.is_dir()]
+        assert len(folders) == 1
+        # ...and are made again when asked for, preview and all.
+        again = c.get(url("sheet", "/tiles/0/0/0.jpg"))
+        assert again.status_code == 200
+        assert picture(again).size == (375, 275)
+
+
+def test_a_cache_that_cannot_be_written_is_try_again_and_is_not_remembered(lab: Lab) -> None:
+    blocked = lab.tmp / "blocked"
+    blocked.mkdir()
+    (blocked / "previews").write_text("a file where the previews' folder should be")
+    app = create_app(lab.services, ApiSettings(cache_dir=blocked))
+    with local_client(app) as c:
+        for tail in ("/preview", "/tiles/0/0/0.jpg"):
+            r = c.get(url("sheet", tail))
+            assert r.status_code == 503, (tail, r.text)  # was a 500, or a 404 kept for a minute
+            assert r.headers["retry-after"] == "5"
+        deep = c.get(url("sheet", "/tiles/5/0/0.jpg"))  # needs no preview: made, served, not kept
+        assert deep.status_code == 200
+        (blocked / "previews").unlink()  # the disk has room again
+        assert c.get(url("sheet", "/preview")).status_code == 200
+        assert c.get(url("sheet", "/tiles/0/0/0.jpg")).status_code == 200
+
+
+def test_a_preview_cleared_away_is_made_again_for_the_next_tile(lab: Lab) -> None:
+    assert lab.client.get(url("sheet", "/tiles/0/0/0.jpg")).status_code == 200
+    (preview,) = (lab.tmp / "cache" / "previews").glob("*.jpg")
+    preview.unlink()  # the cache made room, or someone cleared the folder
+    assert picture(lab.client.get(url("sheet", "/tiles/1/1/0.jpg"))).size == (238, 512)
+    assert preview.exists()
+    # Gone between the look and the cut (the job already names it): try again, never a 500.
+    with pytest.raises(tilerender.SourceUnavailable):
+        tilerender.cut_tile(TileJob("cut", str(lab.tmp / "gone.jpg"), 375, 275, 0, 0, 375, 275))

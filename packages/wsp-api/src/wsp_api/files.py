@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import io
 import logging
 import os
 import tempfile
@@ -33,8 +35,9 @@ from wsp_api.originals import (
     stored_file,
 )
 from wsp_api.schemas import ArchiveListing, ArchiveView
+from wsp_api.tilecache import DerivedCache
 from wsp_api.tilerender import RenderFailed, SourceUnavailable
-from wsp_api.tileroutes import add_tile_routes, file_key, make_renderer
+from wsp_api.tileroutes import TILES_VERSION, add_tile_routes, file_key, make_renderer
 from wsp_api.tiles import PREVIEW_SIZE
 from wsp_api.views import Library, parse_doc
 from wsp_core.model import DocRecord
@@ -146,12 +149,15 @@ def files_router(lib: Library) -> APIRouter:
     transfers = asyncio.Semaphore(MAX_TRANSFERS)
     private_cache: list[Path] = []  # without a cache dir: one private temporary directory per router
 
-    def preview_dir() -> Path:
+    def cache_root() -> Path:
         if lib.settings.cache_dir is not None:
-            return lib.settings.cache_dir / "previews"
+            return lib.settings.cache_dir
         if not private_cache:
             private_cache.append(Path(tempfile.mkdtemp(prefix="wsp-previews-")))
         return private_cache[0]
+
+    # Previews and map tiles under one bound; previews were kept without any before 2026-12-02.
+    cache = DerivedCache(cache_root, lib.settings.tile_cache_bytes, version=TILES_VERSION)
 
     # One decode at a time, in its own pool: a 100-megapixel map scan takes seconds and must not hold
     # a `nas` slot that document reads need. Requests beyond the small queue are shed with a 503.
@@ -221,7 +227,14 @@ def files_router(lib: Library) -> APIRouter:
     async def make_preview(src: Path, out: Path, key: str) -> Path:
         try:
             if src.suffix.lower() != ".pdf":
-                return await previews.run(lambda: out if out.is_file() else _render_preview(src, out))
+
+                def decode() -> Path:
+                    if not out.is_file():
+                        _render_preview(src, out)
+                        cache.preview_made(key)  # counted, and room made for it, on this thread
+                    return out
+
+                return await previews.run(decode)
             # A PDF is drawn where its tiles are (wsp_api.tileroutes.make_renderer): in the worker
             # process when the server runs, so a file that makes pdfium crash or take a gigabyte
             # ends the worker, not the API. Before 2026-12-02 pdfium rendered the whole page in
@@ -232,7 +245,19 @@ def files_router(lib: Library) -> APIRouter:
                 raise ApiError(404, "no_preview", f"the file could not be previewed: {exc}") from None
             except SourceUnavailable:
                 raise storage_unavailable() from None
-            return await previews.run(lambda: _keep(data, out))
+
+            def keep() -> Path:
+                _keep(data, out)
+                cache.preview_made(key)
+                return out
+
+            return await previews.run(keep)
+        except CacheUnwritable:
+            # A full disk, a cache folder that cannot be written: the library's trouble for now, not
+            # a fact about the file. Try again; nothing is remembered.
+            raise ApiError(
+                503, "busy", "the preview could not be kept; try again shortly", retry_after=RETRY_AFTER
+            ) from None
         except ApiError as exc:
             if exc.code == "no_preview":
                 failed[key] = (time.monotonic() + PREVIEW_FAILED_TTL, exc.message)
@@ -248,8 +273,9 @@ def files_router(lib: Library) -> APIRouter:
     async def preview_of(src: Path, key: str) -> Path:
         """The cached preview of the stored file ``src`` (whose :func:`file_key` is ``key``), made
         now if it is not there yet."""
-        out = preview_dir() / f"{key}.jpg"
+        out = cache.preview_path(key)
         if out.is_file():  # a cached preview never waits behind a render
+            cache.preview_used(key)
             return out
         bad = failed.get(key)
         if bad is not None:
@@ -263,7 +289,7 @@ def files_router(lib: Library) -> APIRouter:
             task.add_done_callback(lambda t: made(key, t))
         return await asyncio.shield(task)
 
-    add_tile_routes(r, lib, locate, preview_of, renderer)
+    add_tile_routes(r, lib, locate, preview_of, renderer, cache)
 
     listings = archive.Listings()
     # A metadata XML file is parsed whole (gNATSGO's is 7 MB): one at a time, like previews.
@@ -400,15 +426,23 @@ def attachment(name: str) -> str:
     return f"attachment; filename=\"{plain}\"; filename*=UTF-8''{quote(name, safe='')}"
 
 
+class CacheUnwritable(Exception):  # noqa: N818 - reads as what it says at the raise
+    """The preview was made and could not be written to the cache."""
+
+
 def _keep(data: bytes, out: Path) -> Path:
-    """Write a preview made elsewhere to its place in the cache, whole or not at all."""
-    out.parent.mkdir(parents=True, exist_ok=True)
+    """Write a preview to its place in the cache, whole or not at all."""
     tmp = out.with_name(f"{out.name}.{os.getpid()}.tmp")
     try:
+        out.parent.mkdir(parents=True, exist_ok=True)
         tmp.write_bytes(data)
         tmp.replace(out)
+    except OSError as exc:
+        log.warning("preview cache: not written: %s: %s", type(exc).__name__, exc)
+        raise CacheUnwritable(str(exc)) from exc
     finally:
-        tmp.unlink(missing_ok=True)
+        with contextlib.suppress(OSError):
+            tmp.unlink(missing_ok=True)
     return out
 
 
@@ -417,16 +451,12 @@ def _render_preview(src: Path, out: Path) -> Path:
     from PIL import Image  # imported on use: only previews need it
 
     Image.MAX_IMAGE_PIXELS = 400_000_000  # USGS map scans run to ~100 megapixels; still a bomb guard
-    out.parent.mkdir(parents=True, exist_ok=True)
-    tmp = out.with_name(f"{out.name}.{os.getpid()}.tmp")
+    data = io.BytesIO()
     try:
         with Image.open(src) as img:
             img.draft("RGB", (PREVIEW_SIZE, PREVIEW_SIZE))  # JPEG: decode at a reduced scale
             img.thumbnail((PREVIEW_SIZE, PREVIEW_SIZE))
-            img.convert("RGB").save(tmp, "JPEG", quality=85, optimize=True)
-        tmp.replace(out)
+            img.convert("RGB").save(data, "JPEG", quality=85, optimize=True)
     except (OSError, ValueError, Image.DecompressionBombError) as exc:
         raise ApiError(404, "no_preview", f"the file could not be previewed: {exc}") from exc
-    finally:
-        tmp.unlink(missing_ok=True)
-    return out
+    return _keep(data.getvalue(), out)  # a cache that cannot be written is not the file's fault

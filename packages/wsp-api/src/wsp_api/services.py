@@ -96,6 +96,9 @@ class ApiSettings:
     # 0 makes them in-process (tests, the sample backend, the CLI). Never more than one at a time.
     tile_workers: int = 0
     tile_memory_bytes: int = 1536 * 1024 * 1024  # the worker's address-space limit
+    # The bound of what is kept under `cache_dir` of map scans, previews and tiles together
+    # (wsp_api.tilecache): the least recently used sheet goes first.
+    tile_cache_bytes: int = 5 * 1024**3
     # Bounded executors for routes that may block on the NAS or a ZIM worker (wsp_api.offload).
     nas_workers: int = 8
     nas_queue: int = 32

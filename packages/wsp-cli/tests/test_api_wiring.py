@@ -145,6 +145,10 @@ def test_api_services_create_no_signing_key_and_read_the_feed_read_only(
     off = bootstrap.serve_settings({**cfg, "api": {"tile_workers": 0}}, lay)
     assert off.tile_workers == 0
     assert tuned.tile_memory_bytes == 512 * 1024 * 1024
+    # The cache of map previews and tiles is bounded, for the server and the CLI alike.
+    assert settings.tile_cache_bytes == 5 * 1024**3 == bootstrap.api_settings(cfg, lay).tile_cache_bytes
+    small = bootstrap.api_settings({**cfg, "api": {"tile_cache_mb": 100}}, lay)
+    assert small.tile_cache_bytes == 100 * 1024 * 1024
 
 
 def test_bad_api_numbers_are_config_errors() -> None:

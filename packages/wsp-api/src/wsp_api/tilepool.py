@@ -17,8 +17,8 @@ The shape is :mod:`wsp_api.zimpool`'s, cut down to what tiles need:
 * **Strikes.** A file that was being worked on when the worker died, ran out of memory or was
   killed over a tile :data:`STRIKES` times within :data:`STRIKE_WINDOW` seconds is refused for the
   rest of that time instead of killing workers in a loop. Only the request the worker was working
-  on is blamed: the others were only waiting. An open that took too long is not a strike: that is
-  the share having a slow day, and the sheet must not stay refused after it is back.
+  on is blamed: the others were only waiting. A request that ran out of time counts half: that may
+  be the share having a slow day, and it takes six of those to refuse a sheet.
 * **Restart, and a fresh start now and then.** A dead worker is replaced on the next request (with a
   pause after several deaths in a row). After ``recycle_after`` requests an idle worker is replaced
   too: whatever a long-lived decoder has kept does not grow for ever.
@@ -53,7 +53,7 @@ STRIKE_WINDOW = 600.0
 RESTART_BURST = 5  # starts within RESTART_WINDOW before pausing
 RESTART_WINDOW = 60.0
 RESTART_BACKOFF = 10.0
-OPENS = frozenset({"info", "preview"})  # requests that read a whole file from the share
+SLOW = 0.5  # the weight of a request that ran out of time, against 1 for one that ended the worker
 MAX_REPLY = 4 * 1024 * 1024  # bytes of one answer: a 512 px JPEG is under 300 kB
 
 Key = tuple[str, tuple[object, ...]]
@@ -70,7 +70,6 @@ class _Call:
     key: Key
     limit: float  # seconds the worker may work on it
     proc: subprocess.Popen[bytes]  # the worker it was sent to
-    reads_file: bool  # one of OPENS, not a tile
 
 
 class TileProcessPool:
@@ -102,7 +101,7 @@ class TileProcessPool:
         self._head_since = 0.0  # when the worker took up the request it is working on
         self._retiring = False  # the next start replaces a worker let go on purpose: no crash
         self._starts: deque[float] = deque(maxlen=RESTART_BURST)
-        self._strikes: dict[str, deque[float]] = {}
+        self._strikes: dict[str, deque[tuple[float, float]]] = {}  # (when, weight)
         self._closed = False
         self._ending: subprocess.Popen[bytes] | None = None  # a worker that said it is about to end
         self.deaths = 0
@@ -139,6 +138,13 @@ class TileProcessPool:
             with self._lock:
                 self.timed_out += 1
             self._kill_if_stuck()
+            # This caller may only have waited behind a request that is not past its own limit yet.
+            # If that one is stuck, nobody may come to notice: look again when its limit is up.
+            remaining = self._stuck_in()
+            if remaining is not None and remaining > 0:
+                timer = threading.Timer(remaining + 0.05, self._kill_if_stuck)
+                timer.daemon = True
+                timer.start()
             raise busy("the map sheet did not render in time", "timeout") from None
 
     # --- plumbing ---
@@ -216,7 +222,7 @@ class TileProcessPool:
             if not self._pending:
                 self._head_since = time.monotonic()  # the worker takes it up at once
             self._pending[rid] = _Call(
-                future, file, key, self.timeout if limit is None else limit, self._proc, op in OPENS
+                future, file, key, self.timeout if limit is None else limit, self._proc
             )
             self._inflight[key] = future
             self._served += 1
@@ -265,22 +271,28 @@ class TileProcessPool:
         self._died(proc)
 
     def _died(self, proc: subprocess.Popen[bytes]) -> None:
+        # Its pipe closed: it is gone or going. What it held is answered first, and no request is
+        # sent to it any more; only then is its exit waited for.
+        with self._lock:
+            ours = self._proc is proc  # else retired, killed or closed on purpose: accounted for
+            lost: list[_Call] = []
+            if ours:
+                lost = self._forget_worker()
+                self.deaths += 1
+                if lost and self._ending is not proc:  # it died over the request it was working on
+                    self._strike(lost[0].file)
+                self._ending = None
+        for call in lost:
+            call.future.set_exception(busy("the map renderer stopped; try again", "unavailable"))
         try:
             code = proc.wait(timeout=5)
         except subprocess.TimeoutExpired:
             proc.kill()
             code = proc.wait()
-        with self._lock:
-            if self._proc is not proc:  # retired, killed or closed on purpose: already accounted for
-                return
-            lost = self._forget_worker()
-            self.deaths += 1
-            if lost and self._ending is not proc:  # it died over the request it was working on
-                self._strike(lost[0].file)
-            self._ending = None
-        log.warning("tile worker (pid %d) ended with status %s and %d request(s)", proc.pid, code, len(lost))
-        for call in lost:
-            call.future.set_exception(busy("the map renderer stopped; try again", "unavailable"))
+        if ours:
+            log.warning(
+                "tile worker (pid %d) ended with status %s and %d request(s)", proc.pid, code, len(lost)
+            )
 
     def _forget_worker(self) -> list[_Call]:
         """Drop the worker and what it held (lock held); the caller answers those requests."""
@@ -317,8 +329,9 @@ class TileProcessPool:
                 return
             lost = self._forget_worker()
             self.deaths += 1
-            if not head.reads_file:  # a tile of an open sheet that never came: the file's doing
-                self._strike(head.file)
+            # Half a strike: a share having a slow day looks the same from here as a file that sends
+            # pdfium round in circles, so it takes twice as many of these to refuse the file.
+            self._strike(head.file, SLOW)
         log.warning(
             "tile worker (pid %d) killed: no answer in %.0f s; %d request(s) with it",
             proc.pid,
@@ -330,29 +343,39 @@ class TileProcessPool:
         for call in lost:
             call.future.set_exception(busy("the map renderer was restarted; try again", "unavailable"))
 
+    def _stuck_in(self) -> float | None:
+        """Seconds until the request the worker is working on has had its limit (None: nothing is
+        being worked on)."""
+        with self._lock:
+            head = next(iter(self._pending.values()), None)
+            if self._proc is None or head is None:
+                return None
+            return self._head_since + head.limit - time.monotonic()
+
     def _check_strikes(self, file: str) -> None:
         """Lock held. Refuse a file that was being worked on at several recent deaths."""
         hits = self._strikes.get(file)
         if hits is None:
             return
         now = time.monotonic()
-        while hits and now - hits[0] > STRIKE_WINDOW:
+        while hits and now - hits[0][0] > STRIKE_WINDOW:
             hits.popleft()
         if not hits:
             del self._strikes[file]
-        elif len(hits) >= STRIKES:
+        elif sum(weight for _, weight in hits) >= STRIKES:
             raise busy(
                 "this map sheet stopped the renderer repeatedly; it is refused for a while", "unavailable"
             )
 
-    def _strike(self, file: str) -> None:
+    def _strike(self, file: str, weight: float = 1.0) -> None:
         """Lock held."""
         now = time.monotonic()
-        for name in [n for n, hits in self._strikes.items() if not hits or now - hits[-1] > STRIKE_WINDOW]:
+        old = [n for n, hits in self._strikes.items() if not hits or now - hits[-1][0] > STRIKE_WINDOW]
+        for name in old:
             del self._strikes[name]  # old news: the table holds only files that failed lately
-        hits = self._strikes.setdefault(file, deque(maxlen=STRIKES))
-        hits.append(now)
-        if len(hits) >= STRIKES:
+        hits = self._strikes.setdefault(file, deque(maxlen=int(STRIKES / SLOW)))
+        hits.append((now, weight))
+        if sum(w for _, w in hits) >= STRIKES:
             log.error(
                 "refusing tiles of %s for %.0f s: it stopped the renderer %d times",
                 file,
