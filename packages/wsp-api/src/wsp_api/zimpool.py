@@ -9,6 +9,14 @@ libzim memory-maps archives. On the soft-mounted CIFS share an I/O error during 
 * **Coalescing.** Identical requests in flight share one answer.
 * **Timeouts and shedding.** A caller waits at most ``timeout`` seconds; a worker with ``max_pending``
   requests in flight refuses more. Both raise :class:`ZimUnavailable` (HTTP 503), never hang a thread.
+* **The first read of an archive.** An archive its worker has not opened yet (after a start, or after
+  the worker died) may take far longer than a read: 80-99 s for the 119 GB Wikipedia over SMB, 25 s
+  for a 1 GB Wiktionary while the warm-up was opening others (2026-12-02). A request for one waits up
+  to ``cold_timeout`` seconds when its route asked for that and its pool grants it
+  (:func:`wsp_api.offload.wait_for`: the read of a document itself, a few route calls at a time,
+  one such wait per call); otherwise it waits ``timeout`` as for any
+  read. Either way the open goes on in the worker after the caller gave up, and the next call for
+  the archive waits on the same one.
 * **Restart.** A worker that dies fails its requests in flight with :class:`ZimUnavailable` and is
   started again on the next request (with a short back-off after repeated deaths). A file that was
   being read during several deaths is refused for a while instead of crashing workers in a loop.
@@ -24,7 +32,7 @@ import sys
 import threading
 import time
 import zlib
-from collections import deque
+from collections import OrderedDict, deque
 from collections.abc import Callable
 from concurrent.futures import Future
 from concurrent.futures import TimeoutError as FutureTimeout
@@ -33,6 +41,7 @@ from dataclasses import dataclass
 from multiprocessing.connection import Connection
 from typing import cast
 
+from wsp_api.offload import wait_for
 from wsp_api.zimread import EntryData, EntryStat, Want, ZimError, ZimUnavailable
 
 log = logging.getLogger(__name__)
@@ -44,6 +53,11 @@ RESTART_BURST = 5  # restarts within RESTART_WINDOW before backing off
 RESTART_WINDOW = 60.0
 RESTART_BACKOFF = 10.0
 BOOK_TIMEOUT = 300.0  # seconds a book-name read (background index build) may take
+# Seconds a request may wait for an archive's first open: past the largest's (99 s, see WARM_TIMEOUT).
+COLD_TIMEOUT = 120.0
+# Ops that answer from an archive the worker keeps open (wsp_api.zimworker): once one has answered,
+# the archive is open there. Not "book": it opens the archive for the one call and lets it go.
+_OPENING_OPS = frozenset({"read", "stat", "range", "count", "random", "site"})
 
 Key = tuple[str, tuple[str, ...]]
 
@@ -78,7 +92,7 @@ class _Worker:
         self._next = 0
         self._restarts: deque[float] = deque(maxlen=RESTART_BURST)
         self.deaths = 0
-        self.on_death: Callable[[list[str], str], None] = lambda _files, _why: None
+        self.on_death: Callable[[int, list[str], str], None] = lambda _index, _files, _why: None
 
     @property
     def pending(self) -> int:
@@ -168,12 +182,13 @@ class _Worker:
                 self._out = None
             lost = list(self._pending.values())
             self._pending.clear()
-            self.deaths += 1
         if lost or code != 0:
             log.warning(
                 "ZIM worker %d (pid %d) %s with %d request(s) in flight", self.index, proc.pid, why, len(lost)
             )
-        self.on_death([c.file for c in lost], why)
+        self.on_death(self.index, [c.file for c in lost], why)
+        with self._lock:
+            self.deaths += 1  # counted once the pool has heard: who sees the count sees its effects
         for call in lost:
             call.future.set_exception(ZimUnavailable(f"ZIM worker {why}"))
 
@@ -209,15 +224,24 @@ class ZimProcessPool:
         timeout: float = 15.0,
         max_pending: int = 64,
         test_ops: bool = False,
+        cold_timeout: float = COLD_TIMEOUT,
     ) -> None:
         self.timeout = timeout
+        # 0: the first read of an archive waits no longer than any. Never longer than the warm-up
+        # waits for an open, whatever the configuration says (``inf`` is a number in TOML).
+        self.cold_timeout = min(max(0.0, cold_timeout), WARM_TIMEOUT)
         self.max_pending = max_pending
         self._max_open = max_open
         self._threads = threads
         self._test_ops = test_ops
         self._workers = [_Worker(i, self._command) for i in range(max(1, workers))]
         for w in self._workers:
-            w.on_death = self._strike
+            w.on_death = self._worker_died
+        # Per worker, the archives it has answered from since it started: what is open there, as far
+        # as this side can tell (at most ``max_open`` each, as the worker's own cache keeps). An
+        # archive missing here that is open costs nothing (its read answers at once); one listed here
+        # that the worker has let go waits ``timeout``, as every read did before 2026-12-02.
+        self._opened: list[OrderedDict[str, None]] = [OrderedDict() for _ in self._workers]
         self._inflight: dict[Key, Future[object]] = {}
         # Reentrant: a future that is already done runs its done-callback (which takes this lock) at once.
         self._lock = threading.RLock()
@@ -281,27 +305,67 @@ class ZimProcessPool:
     def call(self, op: str, args: tuple[str, ...], file: str, *, timeout: float | None = None) -> object:
         """Run ``op`` in the worker that owns ``file``; identical calls in flight share one answer."""
         key: Key = (op, args)
+        index = self.worker_for(file)
         with self._lock:
             if self._closed:
                 raise ZimUnavailable("ZIM reader closed")
             future = self._inflight.get(key)
             if future is None:
                 self._check_strikes(file)
-                worker = self._workers[self.worker_for(file)]
+                worker = self._workers[index]
                 if worker.pending >= self.max_pending:
                     raise ZimUnavailable("ZIM worker busy")
                 future = worker.submit(op, args, file)
                 self._inflight[key] = future
-                future.add_done_callback(lambda f: self._forget(key, f))
+                future.add_done_callback(lambda f: self._forget(key, index, file, f))
+            cold = op in _OPENING_OPS and file not in self._opened[index]
+        wait = self.timeout if timeout is None else timeout
+        # Asked after the call is in the worker: a request refused the time still started the open,
+        # and its retry (or the next reader's) finds it further along.
+        started = time.monotonic()
         try:
-            return future.result(timeout=self.timeout if timeout is None else timeout)
+            return wait_for(future, wait, self.cold_timeout if cold and timeout is None else 0.0)
         except FutureTimeout as exc:
-            raise ZimUnavailable(f"ZIM read timed out after {self.timeout:.0f} s") from exc
+            waited = time.monotonic() - started
+            if cold:
+                # "May": an archive this side does not list as open may be open and its read hung.
+                raise ZimUnavailable(
+                    f"this archive did not answer in {waited:.0f} s (it may still be opening after a"
+                    " restart); try again shortly"
+                ) from exc
+            raise ZimUnavailable(f"ZIM read timed out after {waited:.0f} s") from exc
 
-    def _forget(self, key: Key, future: Future[object]) -> None:
+    def _forget(self, key: Key, index: int, file: str, future: Future[object]) -> None:
+        failed = None if future.cancelled() else future.exception()
+        answered = not future.cancelled() and failed is None
+        # The worker answered with an error of the archive's own (no such entry type, a bad path):
+        # it looked the archive up, as its cache counts it.
+        touched = answered or (isinstance(failed, ZimError) and not isinstance(failed, ZimUnavailable))
         with self._lock:
             if self._inflight.get(key) is future:
                 del self._inflight[key]
+            # An answer and the death of the worker that gave it are told by one thread (its receiver),
+            # in that order: an archive is never listed for a worker that died after answering. (One
+            # opened by the worker started in its place may be dropped from the list: see ``_opened``.)
+            # The order is the worker cache's (least recently used first), as near as this side can
+            # keep it: every answer for a listed archive moves it to the end. The worker orders by
+            # when a read arrived, this by when it was answered; past ``max_open`` the two may differ
+            # by the reads in flight, and an archive open there may count as not open here for one
+            # read (which then answers at once, or, hung, waits ``cold_timeout``). The server keeps
+            # every archive open (``DEFAULT_ZIM_MAX_OPEN`` 512 a worker, 345 and 300 open on
+            # 2026-12-02), so nothing is let go there.
+            opened = self._opened[index]
+            if key[0] in _OPENING_OPS and (answered or (touched and file in opened)):
+                opened[file] = None
+                opened.move_to_end(file)
+                while len(opened) > self._max_open:
+                    opened.popitem(last=False)
+
+    def _worker_died(self, index: int, files: list[str], why: str) -> None:
+        """A worker is gone, and every archive it had open with it: their next reads are first reads."""
+        with self._lock:
+            self._opened[index].clear()
+        self._strike(files, why)
 
     def _check_strikes(self, file: str) -> None:
         """Lock held. Refuse a file that was in flight during several recent worker deaths."""
@@ -331,4 +395,5 @@ class ZimProcessPool:
         return {
             "workers": [{"pid": w.pid, "pending": w.pending, "deaths": w.deaths} for w in self._workers],
             "inflight": len(self._inflight),
+            "opened": [len(o) for o in self._opened],
         }

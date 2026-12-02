@@ -15,9 +15,12 @@ import threading
 from collections import OrderedDict
 from collections.abc import Callable, Hashable
 from concurrent.futures import Future
+from concurrent.futures import TimeoutError as FutureTimeout
 from dataclasses import dataclass
 from urllib.parse import unquote
 
+from wsp_api.errors import RETRY_AFTER, ApiError
+from wsp_api.offload import wait_for
 from wsp_core.ids import content_hash
 
 _TITLE_RE = re.compile(r"<title[^>]*>(.*?)</title>", re.IGNORECASE | re.DOTALL)
@@ -140,8 +143,12 @@ def render(original: str, rewrite: Callable[[str], str]) -> Rendered:
 class ByteLRU[K: Hashable, V]:
     """Least-recently-used values, bounded by their total size; ``get_or_build`` is single-flight."""
 
-    def __init__(self, max_bytes: int, size: Callable[[V], int]) -> None:
+    def __init__(self, max_bytes: int, size: Callable[[V], int], *, patient_for: float = 0.0) -> None:
+        """``patient_for``: seconds a request may wait for a value another request is building, when
+        its route's pool gives it the time (:func:`wsp_api.offload.wait_for`); without that, until
+        its own deadline."""
         self.max_bytes = max_bytes
+        self.patient_for = patient_for
         self._size = size
         self._items: OrderedDict[K, tuple[V, int]] = OrderedDict()
         self._building: dict[K, Future[V | None]] = {}
@@ -187,7 +194,13 @@ class ByteLRU[K: Hashable, V]:
     ) -> V | None:
         """The cached value, or ``build()`` once however many threads ask at the same time. A failed
         or ``None`` build is not cached (no negative entries), nor one ``keep`` refuses (built on a
-        lookup that failed, 2026-11-04 trawl); those waiting for it still get it."""
+        lookup that failed, 2026-11-04 trawl); those waiting for it still get it.
+
+        A request waiting for another's build waits no longer than a request may: it waited without
+        limit, which was 15 s while a build could not outlast a ZIM read, and became the whole of an
+        archive's open (review 2026-12-02: a page asked for four times while its archive opened
+        held four of the route pool's threads, and every other route answered 503 meanwhile). Now it
+        waits as the builder does, counted among the patient, or to its own deadline; then 503."""
         with self._lock:
             found = self._items.get(key)
             if found is not None:
@@ -200,7 +213,15 @@ class ByteLRU[K: Hashable, V]:
                 pending = self._building[key] = Future()
                 self.misses += 1
         if not mine:
-            return pending.result()
+            try:
+                return wait_for(pending, None, self.patient_for)
+            except FutureTimeout:
+                raise ApiError(
+                    503,
+                    "timeout",
+                    "the page is still being prepared; try again shortly",
+                    retry_after=RETRY_AFTER,
+                ) from None
         try:
             value = build()
         except BaseException as exc:

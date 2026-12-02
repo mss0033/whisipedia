@@ -143,6 +143,20 @@ def test_bad_api_numbers_are_config_errors() -> None:
         bootstrap.serve_settings({"api": {"zim_workers": "two"}}, bootstrap.layout())
 
 
+def test_the_wait_for_an_archive_to_open_is_set_in_the_config() -> None:
+    """2026-12-02: the setting existed in the API and no config key reached it."""
+    lay = bootstrap.layout()
+    assert bootstrap.serve_settings({}, lay).zim_cold_timeout_seconds == 120.0
+    cfg = {"api": {"zim_cold_timeout_seconds": 45}}
+    assert bootstrap.serve_settings(cfg, lay).zim_cold_timeout_seconds == 45.0
+    assert (
+        bootstrap.serve_settings({"api": {"zim_cold_timeout_seconds": 0}}, lay).zim_cold_timeout_seconds == 0
+    )
+    for bad in ("long", -1, float("inf"), float("nan")):  # TOML reads inf and nan as numbers
+        with pytest.raises(bootstrap.ConfigError, match="zim_cold_timeout_seconds"):
+            bootstrap.serve_settings({"api": {"zim_cold_timeout_seconds": bad}}, lay)
+
+
 def test_doctor_require_typos_and_warnings_fail() -> None:
     ok = Check("vault", "Vault", Level.OK, "")
     warn = Check("par2", "par2", Level.WARN, "")

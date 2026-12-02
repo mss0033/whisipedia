@@ -86,6 +86,10 @@ class ApiSettings:
     zim_workers: int = 0
     zim_max_open: int = 0  # open archives per worker; 0: one per Kiwix source (at least 4)
     zim_timeout_seconds: float = 15.0
+    # A document whose archive its worker has not opened yet (after a start) may wait this long for
+    # it, `nas_workers // 2` requests at a time (wsp_api.zimpool, wsp_api.offload.wait_for); 0: no
+    # longer than any read.
+    zim_cold_timeout_seconds: float = 120.0
     page_cache_bytes: int = 64 * 1024 * 1024  # rendered pages (rewritten HTML and text)
     # Bounded executors for routes that may block on the NAS or a ZIM worker (wsp_api.offload).
     nas_workers: int = 8

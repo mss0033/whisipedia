@@ -92,6 +92,25 @@ and needs an ADR.
   (`wsp_api.search`). `highlights` are `[start, end)` code-point ranges into `snippet`.
 - **Document HTML** is the original (ZIM) HTML with relative images rewritten to `/v1/assets/…` and
   relative links to `wsp://` addresses. It is untrusted: clients sanitize it.
+- **The first page of an archive after a restart.** A ZIM read waits `zim_timeout_seconds` (15) and
+  a route that reads the share `nas_timeout_seconds` (20); past either the answer is 503
+  (`zim_unavailable`, `timeout`) with `Retry-After: 5`, and the Navigator asks for the page again by
+  itself after 8 s, up to 15 times. An archive is opened in its worker once and kept open. After a
+  start every current archive is opened in the background: the snapshot refresher opens each
+  single-archive source's archive in turn (sources other sources render with first, then registry
+  order), and one more thread opens every archive of each generation it has passed, largest first;
+  so two opens at a time at most (on 2026-12-02 a 35 GB archive was still not open 30 minutes after
+  the start). An open takes longer than either deadline (that day: about 80 s for the 119 GB
+  Wikipedia, 25 s for a 1 GB Wiktionary), so in `GET /v1/documents/{doc_id}` the read of the page
+  itself (from the document's own archive, or the one it is rendered from) waits up to
+  `zim_cold_timeout_seconds` (120) for an archive that is not open yet, and the route is given up on
+  `nas_timeout_seconds` after that wait ended. A request for a page another request is already
+  building waits the same way. One such wait per request, and half of `nas_workers` requests in one
+  at a time (4 of the default 8; 1 of 2 or 3; none with a single worker, where the longer wait is
+  off). A request over that, a stand-in's lookup, a page's link checks, its images, a search and
+  every other route keep the usual deadlines; a request whose reader left gives its place back at
+  once; and the open goes on in the worker for the retry (`wsp_api.zimpool`,
+  `wsp_api.offload.wait_for`). `[api] zim_cold_timeout_seconds = 0` turns the longer wait off.
 
 ### Automation must mark itself
 

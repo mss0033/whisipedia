@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
+import math
 import os
 import re
 import time
@@ -190,8 +191,10 @@ def serve_settings(cfg: Mapping[str, Any], lay: Layout, *, static_dir: Path | No
     """Settings for ``wsp serve``: library metadata refreshed in the background (requests never read the
     vault for it), warm-up at start, ZIMs read in worker processes (a NAS ``SIGBUS`` kills a worker,
     not the server). Tunables under ``[api]``: ``snapshot_seconds`` (30), ``zim_workers`` (2),
-    ``zim_timeout_seconds`` (15), ``page_cache_mb`` (64), ``nas_workers`` (8), ``nas_queue`` (32),
-    ``nas_timeout_seconds`` (20), ``slow_request_seconds`` (2), ``cache_dir`` (local disk)."""
+    ``zim_timeout_seconds`` (15), ``zim_cold_timeout_seconds`` (120: a document whose archive is not
+    open yet after a start; 0: no longer than any read), ``page_cache_mb`` (64), ``nas_workers`` (8),
+    ``nas_queue`` (32), ``nas_timeout_seconds`` (20), ``slow_request_seconds`` (2), ``cache_dir``
+    (local disk)."""
     api = section(cfg, "api")
     base = api_settings(cfg, lay, static_dir=static_dir)
     return dataclasses.replace(
@@ -199,6 +202,7 @@ def serve_settings(cfg: Mapping[str, Any], lay: Layout, *, static_dir: Path | No
         background=True,
         zim_workers=int(_number(api, "zim_workers", 2)),
         zim_timeout_seconds=_number(api, "zim_timeout_seconds", 15.0),
+        zim_cold_timeout_seconds=_number(api, "zim_cold_timeout_seconds", 120.0),
         page_cache_bytes=int(_number(api, "page_cache_mb", 64) * 1024 * 1024),
         nas_workers=max(1, int(_number(api, "nas_workers", 8))),
         nas_queue=int(_number(api, "nas_queue", 32)),
@@ -209,7 +213,8 @@ def serve_settings(cfg: Mapping[str, Any], lay: Layout, *, static_dir: Path | No
 
 def _number(table: Mapping[str, Any], key: str, default: float) -> float:
     value = table.get(key, default)
-    if isinstance(value, bool) or not isinstance(value, int | float) or value < 0:
+    # Finite: TOML reads ``inf`` and ``nan`` as numbers, and a deadline of either is none.
+    if isinstance(value, bool) or not isinstance(value, int | float) or not 0 <= value < math.inf:
         raise ConfigError(f"[api] {key} must be a non-negative number, not {value!r}")
     return float(value)
 

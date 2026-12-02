@@ -22,7 +22,7 @@ from wsp_api.catalog import FeedCatalog
 from wsp_api.errors import ApiError
 from wsp_api.htmlrewrite import VERSION as REWRITE_VERSION
 from wsp_api.htmlrewrite import rewrite_html
-from wsp_api.offload import DaemonPool, LinkChecks, Offload
+from wsp_api.offload import DaemonPool, LinkChecks, Offload, waiting_for_opens
 from wsp_api.originals import FILE_REF, stored_file
 from wsp_api.outside import OutsideLinks
 from wsp_api.pages import ByteLRU, Rendered, page_links, render
@@ -110,7 +110,10 @@ def _zim_reader(settings: ApiSettings, services: Services) -> ZimReader:
     # (the old default) let stackexchange's 181 archives evict each other on every page.
     max_open = settings.zim_max_open or DEFAULT_ZIM_MAX_OPEN
     return ZimProcessPool(
-        workers=settings.zim_workers, max_open=max_open, timeout=settings.zim_timeout_seconds
+        workers=settings.zim_workers,
+        max_open=max_open,
+        timeout=settings.zim_timeout_seconds,
+        cold_timeout=settings.zim_cold_timeout_seconds,
     )
 
 
@@ -158,7 +161,7 @@ class Library:
             self.zim.names = {x.id: x.name for x in services.sources}
             self.state.home_finder = self.zim
         self.pages: ByteLRU[tuple[str, ...], Rendered] = ByteLRU(
-            settings.page_cache_bytes, lambda r: r.nbytes
+            settings.page_cache_bytes, lambda r: r.nbytes, patient_for=settings.zim_cold_timeout_seconds
         )
         self.nas = Offload(
             workers=settings.nas_workers,
@@ -167,6 +170,10 @@ class Library:
             name="nas",
             share=True,
             on_storage_error=self.storage.mark_away,
+            # The document route's reads of archives not open yet (wsp_api.offload.wait_for): half
+            # the threads at most, so the other half keeps answering at the usual deadline; one of
+            # two or three; none of one (it would be the whole pool).
+            patient=max(1, settings.nas_workers // 2) if settings.nas_workers > 1 else 0,
         )
         self.searches = Offload(
             workers=settings.search_workers,
@@ -643,7 +650,8 @@ class Library:
             return None
         if gen is None:
             return None
-        page = self.rendered(source_id, gen, f"zim:{native_id}", native_id)
+        with waiting_for_opens():  # the document itself: it may wait for its archive to open
+            page = self.rendered(source_id, gen, f"zim:{native_id}", native_id)
         if page is None:
             return None
         doc = DocRecord(
@@ -706,7 +714,8 @@ class Library:
                 or (self.vault.current(doc.source_id) if doc.html_ref else None)
             )
             if doc.html_ref and gen is not None and stored_file(doc) is None:
-                page = self.rendered(doc.source_id, gen, doc.html_ref, doc.native_id)
+                with waiting_for_opens():  # the document's own archive
+                    page = self.rendered(doc.source_id, gen, doc.html_ref, doc.native_id)
                 if page is not None:
                     html, section = page.html, page.section
                     # A title refined before the repair stops at a character reference (warc2zim:
@@ -717,8 +726,12 @@ class Library:
                         doc = replace(doc, title=fixed)
             if html is None and at is None:
                 # e.g. the Wikipedia dump (indexed text) rendered with the Kiwix ZIM's page for its title.
+                # The rendition is the page the reader gets, so it may wait for its archive as the
+                # document's own does. Not a stand-in's existence check (``stand_in`` above): that
+                # reads another source's archive to learn whether to offer it.
                 for alt in renditions(self.s.source(doc.source_id), doc, self.vault):
-                    page = self.rendered(alt.source_id, alt.generation, alt.html_ref, alt.html_ref[4:])
+                    with waiting_for_opens():
+                        page = self.rendered(alt.source_id, alt.generation, alt.html_ref, alt.html_ref[4:])
                     if page is not None:
                         html, rendition, section = page.html, alt, page.section
                         break
