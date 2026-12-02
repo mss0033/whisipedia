@@ -91,6 +91,11 @@ class ApiSettings:
     # longer than any read.
     zim_cold_timeout_seconds: float = 120.0
     page_cache_bytes: int = 64 * 1024 * 1024  # rendered pages (rewritten HTML and text)
+    # Map-sheet tiles (wsp_api.tileroutes): 1 makes them in a worker process with a memory limit, so
+    # a PDF that makes pdfium crash or take a gigabyte ends the worker, not the API (wsp_api.tilepool);
+    # 0 makes them in-process (tests, the sample backend, the CLI). Never more than one at a time.
+    tile_workers: int = 0
+    tile_memory_bytes: int = 1536 * 1024 * 1024  # the worker's address-space limit
     # Bounded executors for routes that may block on the NAS or a ZIM worker (wsp_api.offload).
     nas_workers: int = 8
     nas_queue: int = 32

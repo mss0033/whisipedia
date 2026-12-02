@@ -186,6 +186,8 @@ class Library:
         # /v1/links/missing: four lookups at a time, shared by every page, so one slow archive does not
         # hold up a page's other links. Daemon threads: they never keep a process alive.
         self.link_checks = DaemonPool(4, "link-check")
+        # What routers started that must stop with the application (the map tiles' worker process).
+        self.closers: list[Callable[[], None]] = []
         self.link_answers = LinkChecks(self.link_checks)
         self._history: OrderedDict[tuple[DocId, tuple[str, ...]], tuple[tuple[str, str], ...]] = OrderedDict()
         self._history_lock = threading.Lock()
@@ -241,6 +243,9 @@ class Library:
 
     def close(self) -> None:
         self.state.stop()
+        for closer in self.closers:
+            with contextlib.suppress(Exception):  # one that fails must not keep the rest from closing
+                closer()
         self.nas.close()
         self.searches.close()
         self.link_checks.close()

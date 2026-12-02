@@ -87,16 +87,15 @@ def test_tiles_cover_each_level_exactly_and_nothing_else() -> None:
     assert p.box(0, 0, -1) is None
 
 
-def test_levels_up_to_the_preview_are_the_cut_ones_and_keep_their_sizes() -> None:
+def test_levels_up_to_the_preview_are_the_ones_cut_from_it() -> None:
     p = Pyramid.for_page(1179, 1431)
-    assert p.cut_levels(2000) == 3  # 358, 716 and 1431 on the long side; 2862 is rendered
-    low = p.truncated(3)
-    assert (low.width, low.height, low.levels) == (1179, 1431, 3)
-    assert low.scale == 1.0
-    assert [low.size(z) for z in range(3)] == [p.size(z) for z in range(3)]
+    assert p.cut_levels(2000) == 3  # 358, 716 and 1431 on the long side; 2862 and up are rendered
     assert p.cut_levels(100) == 1  # the smallest level is cut whatever the preview
     assert p.cut_levels(10**6) == p.levels
-    assert p.truncated(99) is p
+    # From an inch a side up, the smallest level is never larger than the preview (4 px/pt at most).
+    for side in (72, 100, 127, 128, 500, 2000, 14400):
+        small = Pyramid.for_page(side, side)
+        assert max(small.size(0)) <= min(2000, side * 4)
 
 
 def test_a_job_that_is_not_one_tile_inside_its_level_is_refused() -> None:
@@ -109,6 +108,7 @@ def test_a_job_that_is_not_one_tile_inside_its_level_is_refused() -> None:
         TileJob("cut", "x.jpg", 1000, 800, 600, 0, TILE, 100),  # past the right edge
         TileJob("cut", "x.jpg", 1000, 800, -1, 0, 10, 10),
         TileJob("cut", "x.jpg", 1000, 800, 0, 0, 0, 10),
+        TileJob("pdf", "x.pdf", MAX_SIDE + 1, 800, 0, 0, TILE, TILE),  # a level past the side limit
     ]:
         with pytest.raises(RenderFailed):
             checked(bad)
@@ -231,14 +231,14 @@ def test_only_a_map_sheet_is_offered_tiles(lab: Lab) -> None:
 def test_the_pyramid_of_a_sheet(lab: Lab) -> None:
     r = lab.client.get(url("sheet", "/tiles.json"))
     assert r.status_code == 200, r.text
-    # The page is 1500 by 1100 points: 12000 by 8800 at 8 px/pt, and the levels no larger than the
-    # 2000 px preview are 375, 750 and 1500 wide. Those are the ones served.
+    # The page is 1500 by 1100 points: 12000 by 8800 at 8 px/pt (576 dpi), six levels down to 375
+    # by 275.
     assert r.json() == {
-        "width": 1500,
-        "height": 1100,
+        "width": 12000,
+        "height": 8800,
         "tile_size": 512,
-        "levels": 3,
-        "dpi": 72.0,
+        "levels": 6,
+        "dpi": 576.0,
         "url_template": r.json()["url_template"],
     }
     # A tile's address names the file it is of: a replaced file's tiles are other addresses.
@@ -279,7 +279,8 @@ def test_tiles_show_the_sheet_and_meet_at_their_edges(lab: Lab) -> None:
     assert near(whole.getpixel((60, 220)), QUARTERS["sw"])
     assert near(whole.getpixel((300, 220)), QUARTERS["se"])
 
-    # The top level served: 1500 by 1100 in 3 by 3 tiles, the last column and row narrower.
+    # The largest level cut from the preview: 1500 by 1100 in 3 by 3 tiles, the last column and row
+    # narrower.
     level = Image.new("RGB", (1500, 1100))
     for x in range(3):
         for y in range(3):
@@ -297,7 +298,9 @@ def test_tiles_show_the_sheet_and_meet_at_their_edges(lab: Lab) -> None:
     assert near(level.getpixel((300, 560)), QUARTERS["sw"])
 
 
-@pytest.mark.parametrize("address", ["3/0/0", "9/0/0", "2/3/0", "2/0/3", "0/1/0", "0/0/1", "2/99/99"])
+@pytest.mark.parametrize(
+    "address", ["6/0/0", "9/0/0", "2/3/0", "2/0/3", "0/1/0", "0/0/1", "5/24/0", "5/0/18", "2/99/99"]
+)
 def test_a_tile_outside_the_pyramid_is_404_and_makes_nothing(
     lab: Lab, address: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -400,7 +403,7 @@ def test_the_levels_cut_from_the_preview_never_render_the_pdf(
     monkeypatch.setattr(pdfium_c, "FPDF_RenderPageBitmap", never)
     monkeypatch.setattr(pdfium.PdfDocument, "__init__", never)  # nor is the PDF opened again
     made = 0
-    for z in range(pyramid["levels"]):
+    for z in range(3):  # 375, 750 and 1500 pixels wide: no larger than the 2000 px preview
         shift = pyramid["levels"] - 1 - z
         w, h = -(-pyramid["width"] >> shift), -(-pyramid["height"] >> shift)
         for x in range(-(-w // 512)):
@@ -415,9 +418,9 @@ def test_a_sheet_is_looked_up_once_for_all_its_tiles(lab: Lab, monkeypatch: pyte
     opened: list[str] = []
     real_info = tileroutes.page_info
 
-    def counted(path: str) -> tilerender.PageInfo:
+    def counted(path: str, ident: str, docs: tilerender.Documents) -> tilerender.PageInfo:
         opened.append(path)
-        return real_info(path)
+        return real_info(path, ident, docs)
 
     looked: list[str] = []
     real_find = tileroutes.Sheets._find  # pyright: ignore[reportPrivateUsage]
@@ -448,14 +451,14 @@ def test_tiles_are_made_one_at_a_time_and_refused_beyond_the_queue(
     lock = threading.Lock()
     real = tileroutes.render
 
-    def slow(job: TileJob) -> bytes:
+    def slow(job: TileJob, docs: tilerender.Documents) -> bytes:
         nonlocal running, most
         with lock:
             running += 1
             most = max(most, running)
         try:
             assert gate.wait(10)
-            return real(job)
+            return real(job, docs)
         finally:
             with lock:
                 running -= 1
@@ -493,17 +496,15 @@ def test_tiles_are_made_one_at_a_time_and_refused_beyond_the_queue(
 def test_a_sheet_opened_cold_by_many_tiles_at_once_is_previewed_once(
     lab: Lab, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from wsp_api import files
+    renders: list[str] = []
+    real = tileroutes.pdf_preview
 
-    renders: list[Path] = []
-    real = files._render_preview  # pyright: ignore[reportPrivateUsage]
-
-    def counted(src: Path, out: Path) -> Path:
-        renders.append(src)
+    def counted(path: str, ident: str, docs: tilerender.Documents) -> bytes:
+        renders.append(path)
         time.sleep(0.2)  # long enough for every request to have arrived
-        return real(src, out)
+        return real(path, ident, docs)
 
-    monkeypatch.setattr(files, "_render_preview", counted)
+    monkeypatch.setattr(tileroutes, "pdf_preview", counted)
     app = create_app(lab.services, ApiSettings(cache_dir=lab.tmp / "cold-cache"))
 
     async def run() -> list[httpx.Response]:
@@ -526,10 +527,10 @@ def test_a_read_that_failed_is_not_remembered_as_a_file_without_tiles(
         RenderFailed("unreadable PDF: Failed to load document (PDFium: File access error)."),
     ]
 
-    def flaky(path: str) -> tilerender.PageInfo:
+    def flaky(path: str, ident: str, docs: tilerender.Documents) -> tilerender.PageInfo:
         if failures:
             raise failures.pop(0)
-        return real(path)
+        return real(path, ident, docs)
 
     monkeypatch.setattr(tileroutes, "page_info", flaky)
     away = lab.client.get(url("sheet", "/tiles.json"))
@@ -581,10 +582,147 @@ def test_a_page_size_pdfium_does_not_take_is_tiled_as_what_it_draws(lab: Lab, me
     # pyramid is that page's, well inside every limit.
     (lab.gen_dir / "sheet.pdf").write_bytes(_pdf_with_page(media_box))
     pyramid = lab.client.get(url("sheet", "/tiles.json")).json()
-    assert (pyramid["width"], pyramid["height"], pyramid["levels"]) == (1224, 1584, 3)
+    assert (pyramid["width"], pyramid["height"], pyramid["levels"]) == (4896, 6336, 5)
     assert picture(lab.client.get(url("sheet", "/tiles/2/2/3.jpg"))).size == (200, 48)
 
 
 def test_a_plain_page_of_a_sheets_size_is_tiled(lab: Lab) -> None:
     (lab.gen_dir / "sheet.pdf").write_bytes(_pdf_with_page("0 0 2961 1799"))  # KY Campbellsville 1986
-    assert lab.client.get(url("sheet", "/tiles.json")).json()["levels"] == 3
+    pyramid = lab.client.get(url("sheet", "/tiles.json")).json()
+    assert (pyramid["width"], pyramid["height"], pyramid["levels"]) == (23688, 14392, 7)
+    blank = picture(lab.client.get(url("sheet", "/tiles/6/46/28.jpg")))  # the last tile of the top level
+    assert blank.size == (136, 56)
+    assert near(blank.getpixel((60, 30)), (255, 255, 255))  # an empty page is white paper
+
+
+# --- the levels above the preview: rendered from the PDF, a tile at a time ---
+
+
+def test_a_level_above_the_preview_is_rendered_from_the_pdf_a_tile_at_a_time(
+    lab: Lab, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import pypdfium2 as pdfium
+
+    bitmaps: list[tuple[int, int]] = []
+    real_bitmap = pdfium.PdfBitmap.new_native  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
+
+    def counted(width: int, height: int, colours: int) -> object:
+        bitmaps.append((width, height))
+        return real_bitmap(width, height, colours)
+
+    def never(*_a: object, **_k: object) -> object:
+        raise AssertionError("a whole page was rendered for a tile")
+
+    monkeypatch.setattr(pdfium.PdfBitmap, "new_native", counted)
+    monkeypatch.setattr(pdfium.PdfPage, "render", never)  # the whole-page call the preview uses
+
+    # The top level is 12000 by 8800: the quarters meet at x 6000, y 4400. Tile 11, 8 starts at
+    # 5632, 4096, so the border is 368 pixels in and 304 down.
+    tile = picture(lab.client.get(url("sheet", "/tiles/5/11/8.jpg")))
+    assert tile.size == (512, 512)
+    assert near(tile.getpixel((300, 200)), QUARTERS["nw"])
+    assert near(tile.getpixel((440, 200)), QUARTERS["ne"])
+    assert near(tile.getpixel((300, 400)), QUARTERS["sw"])
+    assert near(tile.getpixel((440, 400)), QUARTERS["se"])
+    assert near(tile.getpixel((340, 200)), QUARTERS["nw"])  # the border, to within the scan's blur
+    assert near(tile.getpixel((396, 200)), QUARTERS["ne"])
+    # The last tile of the level, and one of each level above the preview.
+    assert picture(lab.client.get(url("sheet", "/tiles/5/23/17.jpg"))).size == (224, 96)
+    assert picture(lab.client.get(url("sheet", "/tiles/4/11/8.jpg"))).size == (368, 304)
+    assert picture(lab.client.get(url("sheet", "/tiles/3/5/4.jpg"))).size == (440, 152)
+    assert bitmaps == [(512, 512), (224, 96), (368, 304), (440, 152)]  # never more than a tile
+    assert all(w * h <= 512 * 512 for w, h in bitmaps)
+
+
+def test_tiles_of_a_rendered_level_meet_the_level_below(lab: Lab) -> None:
+    """Level 3 (3000 by 2200, from the PDF) shows what level 2 (1500 by 1100, from the preview)
+    shows, twice as large: the two ways of making a tile agree on where the sheet is."""
+    low = picture(lab.client.get(url("sheet", "/tiles/2/1/1.jpg")))  # pixels 512-1023, 512-1023
+    high = picture(lab.client.get(url("sheet", "/tiles/3/2/2.jpg")))  # pixels 1024-1535, 1024-1535
+    # The quarters' border: x 750, y 550 at level 2 (238, 38 in the tile); x 1500, y 1100 at level 3
+    # (476, 76 in the tile).
+    assert near(low.getpixel((230, 30)), QUARTERS["nw"])
+    assert near(low.getpixel((246, 46)), QUARTERS["se"])
+    assert near(high.getpixel((468, 68)), QUARTERS["nw"])
+    assert near(high.getpixel((484, 84)), QUARTERS["se"])
+    assert near(high.getpixel((484, 68)), QUARTERS["ne"])
+    assert near(high.getpixel((468, 84)), QUARTERS["sw"])
+
+
+def test_the_server_makes_tiles_in_a_worker_process_and_never_opens_the_pdf_itself(
+    lab: Lab, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import pypdfium2 as pdfium
+
+    app = create_app(lab.services, ApiSettings(cache_dir=lab.tmp / "cache", tile_workers=1))
+
+    def never(*_a: object, **_k: object) -> None:
+        raise AssertionError("the API process opened a PDF for a tile")
+
+    monkeypatch.setattr(pdfium.PdfDocument, "__init__", never)  # in this process only
+    try:
+        with local_client(app) as c:
+            assert c.get(url("sheet", "/tiles.json")).json()["levels"] == 6
+            # The first thing a viewer asks for is the whole sheet in one tile: the preview it is
+            # cut from is drawn by the worker too, not by this process.
+            whole = picture(c.get(url("sheet", "/tiles/0/0/0.jpg")))
+            assert near(whole.getpixel((60, 60)), QUARTERS["nw"])
+            with Image.open(io.BytesIO(c.get(url("sheet", "/preview")).content)) as preview:
+                assert preview.size == (2000, 1467)
+            tile = picture(c.get(url("sheet", "/tiles/5/11/8.jpg")))
+            assert near(tile.getpixel((300, 200)), QUARTERS["nw"])
+            assert near(tile.getpixel((440, 400)), QUARTERS["se"])
+            assert c.get(url("atlas", "/tiles.json")).json()["error"]["code"] == "no_tiles"
+            assert c.get(url("broken", "/tiles/0/0/0.jpg")).json()["error"]["code"] == "no_tiles"
+            gone = c.get(url("sheet", "/tiles/5/24/0.jpg"))
+            assert gone.status_code == 404
+    finally:
+        app.state.library.close()
+
+
+def test_a_sheet_replaced_by_another_file_is_not_served_from_the_one_still_open(lab: Lab) -> None:
+    before = picture(lab.client.get(url("sheet", "/tiles/5/2/2.jpg")))
+    assert near(before.getpixel((100, 100)), QUARTERS["nw"])
+    flipped = sheet_image().transpose(Image.Transpose.FLIP_LEFT_RIGHT)
+    flipped.save(lab.gen_dir / "sheet.pdf", resolution=72.0)
+    app = create_app(lab.services, ApiSettings(cache_dir=lab.tmp / "cache"))  # nothing remembered
+    with local_client(app) as c:
+        after = picture(c.get(url("sheet", "/tiles/5/2/2.jpg")))
+    assert near(after.getpixel((100, 100)), QUARTERS["ne"])  # the new file's north-west corner
+
+
+def test_no_bitmap_larger_than_a_tile_is_ever_made_of_a_pdf_not_even_for_its_preview(
+    lab: Lab, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """One render of a whole sheet is 0.5-1.6 GB. The preview is drawn in bands and every tile into
+    a bitmap of its own size: nothing asks pdfium for more than 512 by 512 pixels at once."""
+    import pypdfium2 as pdfium
+
+    bitmaps: list[tuple[int, int]] = []
+    real_bitmap = pdfium.PdfBitmap.new_native  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
+
+    def counted(width: int, height: int, colours: int) -> object:
+        bitmaps.append((width, height))
+        return real_bitmap(width, height, colours)
+
+    def never(*_a: object, **_k: object) -> object:
+        raise AssertionError("a whole page was rendered")
+
+    monkeypatch.setattr(pdfium.PdfBitmap, "new_native", counted)
+    monkeypatch.setattr(pdfium.PdfPage, "render", never)
+    r = lab.client.get(url("sheet", "/preview"))
+    assert r.status_code == 200, r.text
+    with Image.open(io.BytesIO(r.content)) as preview:
+        assert preview.size == (2000, 1467)
+        rgb = preview.convert("RGB")
+        assert near(rgb.getpixel((300, 300)), QUARTERS["nw"])
+        assert near(rgb.getpixel((1700, 300)), QUARTERS["ne"])
+        assert near(rgb.getpixel((300, 1200)), QUARTERS["sw"])
+        assert near(rgb.getpixel((1700, 1200)), QUARTERS["se"])
+        # The bands meet: down one column that crosses eleven of them, the colour changes once.
+        column = [near(rgb.getpixel((300, y)), QUARTERS["nw"]) for y in range(20, 1440, 7)]
+        assert column == sorted(column, reverse=True)
+    assert len(bitmaps) == 12  # 1467 rows in bands of 131
+    assert picture(lab.client.get(url("sheet", "/tiles/0/0/0.jpg"))).size == (375, 275)
+    assert picture(lab.client.get(url("sheet", "/tiles/5/0/0.jpg"))).size == (512, 512)
+    assert max(w * h for w, h in bitmaps) <= 512 * 512

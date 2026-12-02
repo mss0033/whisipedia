@@ -6,7 +6,7 @@ the reader also wants the file itself: a map is a picture, a handbook has figure
 * ``GET /v1/files/{doc_id}``: the bytes, from the document's own generation in the vault (never a path
   outside it). PDFs and web images open inline; anything else downloads.
 * ``GET /v1/files/{doc_id}/preview``: a JPEG of a scanned map or image (browsers cannot show a GeoTIFF)
-  or of a PDF's first page (a USGS map sheet), at most :data:`PREVIEW_SIZE` pixels on its long side,
+  or of a PDF's first page (a USGS map sheet), at most ``PREVIEW_SIZE`` pixels on its long side,
   cached on local disk.
 * ``GET /v1/files/{doc_id}/tiles.json`` and ``/tiles/{z}/{x}/{y}.jpg``: a map sheet as a pyramid of
   tiles, so its small print can be read (:mod:`wsp_api.tileroutes`).
@@ -28,7 +28,6 @@ from wsp_core.model import DocRecord
 
 FILES_PREFIX = "/v1/files/"
 FILE_REF = "file:"
-PREVIEW_SIZE = 2000
 MEDIA_TYPES: dict[str, str] = {
     ".pdf": "application/pdf",
     ".tif": "image/tiff",

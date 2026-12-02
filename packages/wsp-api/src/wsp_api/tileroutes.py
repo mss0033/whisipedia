@@ -17,8 +17,11 @@ What a request costs, in order, each step refusing before the next is paid for:
    remembered per file, since opening a PDF reads all of it.
 4. A browser that holds the tile gets 304 from its ``ETag`` (the file's identity and the tile's
    address) with nothing read.
-5. Only then is a tile made, in a queue of its own with one worker (:class:`InProcessRenderer`):
-   beyond the queue a request is refused with 503, never made to wait in a request thread.
+5. Only then is a tile made, one at a time with a short queue behind: in a worker process with a
+   memory limit when the server runs (:class:`wsp_api.tilepool.TileProcessPool`), on a thread of
+   this process otherwise (:class:`InProcessRenderer`: tests, the CLI). Beyond the queue a request is
+   refused with 503, never made to wait in a request thread. A level no larger than the cached
+   preview is cut from it; a level above is rendered from the PDF, the one tile and nothing more.
 """
 
 from __future__ import annotations
@@ -40,9 +43,21 @@ from fastapi import Path as PathParam
 from wsp_api import sites
 from wsp_api.errors import ApiError, errors, storage_unavailable
 from wsp_api.offload import Offload
-from wsp_api.originals import FILES_PREFIX, PREVIEW_SIZE, is_map_sheet
+from wsp_api.originals import FILES_PREFIX, is_map_sheet
 from wsp_api.schemas import DocKind, TilePyramid
-from wsp_api.tilerender import PageInfo, RenderFailed, SourceUnavailable, TileJob, page_info, render
+from wsp_api.tilepool import TileProcessPool
+from wsp_api.tilerender import (
+    MAX_SOURCE_BYTES,
+    Documents,
+    PageInfo,
+    RenderFailed,
+    SourceUnavailable,
+    TileJob,
+    page_info,
+    pdf_preview,
+    preview_size,
+    render,
+)
 from wsp_api.tiles import TILE, NoPyramid, Pyramid
 from wsp_api.views import Library, parse_doc
 from wsp_core.ids import DocId
@@ -51,11 +66,11 @@ from wsp_core.model import DocRecord
 SHEET_TTL = 60.0  # seconds a looked-up sheet is trusted before its file is looked at again
 SHEETS_KEPT = 256
 INFOS_KEPT = 1024  # page sizes remembered, by file identity
-MAX_SOURCE_BYTES = 256 * 1024 * 1024  # a PDF larger than this is not opened for tiles (sheets: 5-100 MB)
 RENDER_QUEUE = 16  # tiles waiting for the one worker; a viewport is a dozen, a browser sends six at once
 RENDER_TIMEOUT = 20.0
 # Opening a sheet reads all of it from the NAS (0.5-1.2 s for 14-36 MB, measured); the largest file
-# taken (MAX_SOURCE_BYTES) on a slow day needs longer than a tile may.
+# taken (MAX_SOURCE_BYTES) on a slow day needs longer than a tile may. A preview is an open and a
+# second or two of drawing: the same limit.
 INFO_TIMEOUT = 60.0
 TILE_CACHE_CONTROL = "private, max-age=604800"
 TILES_VERSION = 1  # part of every ETag: raise it when the same address would give other pixels
@@ -78,20 +93,22 @@ def file_key(path: Path, st: os.stat_result) -> str:
 
 def preview_long_side(info: PageInfo) -> int:
     """The long side of the preview the files route makes of this page (``_pdf_first_page``)."""
-    return min(PREVIEW_SIZE, int(max(info.width, info.height) * 4.0))
+    return max(preview_size(info.width, info.height))
 
 
 @dataclass(frozen=True, slots=True)
 class Sheet:
     src: Path
     key: str
-    pyramid: Pyramid  # what is served
-    cut: int  # levels below this number are cut from the preview
+    pyramid: Pyramid
+    cut: int  # levels below this number are cut from the preview; the others rendered from the PDF
 
 
 class Renderer(Protocol):
-    async def info(self, path: Path) -> PageInfo: ...
+    async def info(self, path: Path, ident: str) -> PageInfo: ...
+    async def preview(self, path: Path, ident: str) -> bytes: ...
     async def tile(self, job: TileJob) -> bytes: ...
+    def close(self) -> None: ...
 
 
 class InProcessRenderer:
@@ -99,15 +116,36 @@ class InProcessRenderer:
 
     def __init__(self) -> None:
         self._pool = Offload(workers=1, queue=RENDER_QUEUE, timeout=RENDER_TIMEOUT, name="tile")
+        self._docs = Documents(max_open=2)
 
-    async def info(self, path: Path) -> PageInfo:
-        return await self._pool.run(lambda: page_info(str(path)), timeout=INFO_TIMEOUT)
+    async def info(self, path: Path, ident: str) -> PageInfo:
+        return await self._pool.run(lambda: page_info(str(path), ident, self._docs), timeout=INFO_TIMEOUT)
+
+    async def preview(self, path: Path, ident: str) -> bytes:
+        return await self._pool.run(lambda: pdf_preview(str(path), ident, self._docs), timeout=INFO_TIMEOUT)
 
     async def tile(self, job: TileJob) -> bytes:
-        return await self._pool.run(lambda: render(job))
+        return await self._pool.run(lambda: render(job, self._docs))
 
     def close(self) -> None:
-        self._pool.close()
+        self._pool.close()  # the open sheets go with the process: a render may still hold one
+
+
+def make_renderer(lib: Library) -> Renderer:
+    """What decodes a stored PDF for its preview and tiles: a worker process with a memory limit
+    when the server runs, this process otherwise. It stops with the application."""
+    renderer: Renderer
+    if lib.settings.tile_workers > 0:
+        renderer = TileProcessPool(
+            queue=RENDER_QUEUE,
+            timeout=RENDER_TIMEOUT,
+            open_timeout=INFO_TIMEOUT,
+            memory_bytes=lib.settings.tile_memory_bytes,
+        )
+    else:
+        renderer = InProcessRenderer()
+    lib.closers.append(renderer.close)
+    return renderer
 
 
 def no_tiles(why: str) -> ApiError:
@@ -170,7 +208,7 @@ class Sheets:
             self._infos.move_to_end(key)
             return known
         try:
-            known = await self._renderer.info(path)
+            known = await self._renderer.info(path, key)
         except RenderFailed as exc:
             # Remembered for SHEET_TTL by the caller, not here for good: a read that failed on the
             # share and a file that is no PDF come back from pdfium looking alike.
@@ -193,7 +231,7 @@ class Sheets:
             except NoPyramid as exc:
                 raise no_tiles(str(exc)) from None
             cut = full.cut_levels(preview_long_side(info))
-            found: Sheet | str = Sheet(path, key, full.truncated(cut), cut)
+            found: Sheet | str = Sheet(path, key, full, cut)
         except ApiError as exc:
             # Only "this file has no tiles" is worth remembering (for a minute). Busy is not, and
             # neither is "no such file": while the share is away that is answered 503 (wsp_api.errors).
@@ -222,8 +260,8 @@ def add_tile_routes(
     lib: Library,
     locate: Callable[[str], tuple[DocRecord, Path]],
     preview_of: Callable[[Path, str], Awaitable[Path]],
+    renderer: Renderer,
 ) -> None:
-    renderer = InProcessRenderer()
     sheets = Sheets(lib, locate, renderer)
 
     @r.get(
@@ -276,8 +314,11 @@ def add_tile_routes(
         if _matches(request, etag):
             return Response(status_code=304, headers=headers)
         width, height = sheet.pyramid.size(level)
-        preview = await preview_of(sheet.src, sheet.key)
-        job = TileJob("cut", str(preview), width, height, box.left, box.top, box.width, box.height)
+        place = (width, height, box.left, box.top, box.width, box.height)
+        if level < sheet.cut:
+            job = TileJob("cut", str(await preview_of(sheet.src, sheet.key)), *place)
+        else:
+            job = TileJob("pdf", str(sheet.src), *place, ident=sheet.key)
         try:
             body = await renderer.tile(job)
         except RenderFailed as exc:

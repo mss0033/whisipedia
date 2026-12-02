@@ -194,7 +194,9 @@ def serve_settings(cfg: Mapping[str, Any], lay: Layout, *, static_dir: Path | No
     ``zim_timeout_seconds`` (15), ``zim_cold_timeout_seconds`` (120: a document whose archive is not
     open yet after a start; 0: no longer than any read), ``page_cache_mb`` (64), ``nas_workers`` (8),
     ``nas_queue`` (32), ``nas_timeout_seconds`` (20), ``slow_request_seconds`` (2), ``cache_dir``
-    (local disk)."""
+    (local disk), ``tile_workers`` (1: map-sheet tiles are made in a worker process; 0: in the server
+    itself, which then has no memory limit on a hostile PDF), ``tile_memory_mb`` (1536: that worker's
+    limit)."""
     api = section(cfg, "api")
     base = api_settings(cfg, lay, static_dir=static_dir)
     return dataclasses.replace(
@@ -204,11 +206,23 @@ def serve_settings(cfg: Mapping[str, Any], lay: Layout, *, static_dir: Path | No
         zim_timeout_seconds=_number(api, "zim_timeout_seconds", 15.0),
         zim_cold_timeout_seconds=_number(api, "zim_cold_timeout_seconds", 120.0),
         page_cache_bytes=int(_number(api, "page_cache_mb", 64) * 1024 * 1024),
+        tile_workers=1 if _number(api, "tile_workers", 1) >= 1 else 0,
+        tile_memory_bytes=int(_tile_memory_mb(api) * 1024 * 1024),
         nas_workers=max(1, int(_number(api, "nas_workers", 8))),
         nas_queue=int(_number(api, "nas_queue", 32)),
         nas_timeout_seconds=_number(api, "nas_timeout_seconds", 20.0),
         slow_request_seconds=_number(api, "slow_request_seconds", 2.0),
     )
+
+
+TILE_MEMORY_MIN_MB = 256  # below this the tile worker cannot start; 0 would mean "no limit"
+
+
+def _tile_memory_mb(api: Mapping[str, Any]) -> float:
+    value = _number(api, "tile_memory_mb", 1536)
+    if value < TILE_MEMORY_MIN_MB:
+        raise ConfigError(f"[api] tile_memory_mb must be at least {TILE_MEMORY_MIN_MB}, not {value:g}")
+    return value
 
 
 def _number(table: Mapping[str, Any], key: str, default: float) -> float:

@@ -136,11 +136,23 @@ def test_api_services_create_no_signing_key_and_read_the_feed_read_only(
     assert settings.zim_workers == 2
     assert settings.cache_dir == tmp_path / "cache" / "api"
     assert not bootstrap.api_settings(cfg, lay).background  # the in-process CLI starts no threads
+    # The server makes map-sheet tiles in a worker process with a memory limit; the CLI in-process.
+    assert settings.tile_workers == 1
+    assert settings.tile_memory_bytes == 1536 * 1024 * 1024
+    assert bootstrap.api_settings(cfg, lay).tile_workers == 0
+    tuned = bootstrap.serve_settings({**cfg, "api": {"tile_workers": 4, "tile_memory_mb": 512}}, lay)
+    assert tuned.tile_workers == 1  # never more than one: tiles are made one at a time
+    off = bootstrap.serve_settings({**cfg, "api": {"tile_workers": 0}}, lay)
+    assert off.tile_workers == 0
+    assert tuned.tile_memory_bytes == 512 * 1024 * 1024
 
 
 def test_bad_api_numbers_are_config_errors() -> None:
     with pytest.raises(bootstrap.ConfigError, match="zim_workers"):
         bootstrap.serve_settings({"api": {"zim_workers": "two"}}, bootstrap.layout())
+    for bad in (-1, 0, 64):  # 0 would switch the worker's memory limit off
+        with pytest.raises(bootstrap.ConfigError, match="tile_memory_mb"):
+            bootstrap.serve_settings({"api": {"tile_memory_mb": bad}}, bootstrap.layout())
 
 
 def test_the_wait_for_an_archive_to_open_is_set_in_the_config() -> None:

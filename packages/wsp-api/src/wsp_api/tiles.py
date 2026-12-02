@@ -20,6 +20,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+PREVIEW_SIZE = 2000  # pixels on the long side of a stored scan's preview (wsp_api.files)
 TILE = 512  # pixels a side; a tile is the largest bitmap a request can make (TILE * TILE pixels)
 MAX_SCALE = 8  # pixels a point at the top level (576 dpi)
 MAX_SIDE = 30_000  # pixels a side at the top level: a page that needs more at 1 px/pt has no tiles
@@ -97,11 +98,3 @@ class Pyramid:
         while n < self.levels and max(self.size(n)) <= long_side:
             n += 1
         return n
-
-    def truncated(self, levels: int) -> Pyramid:
-        """This pyramid's lowest ``levels`` levels as a pyramid of their own."""
-        levels = max(1, min(levels, self.levels))
-        if levels == self.levels:
-            return self
-        w, h = self.size(levels - 1)
-        return Pyramid(w, h, self.scale / (1 << (self.levels - levels)), levels)

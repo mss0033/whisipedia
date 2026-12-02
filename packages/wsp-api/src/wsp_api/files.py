@@ -12,7 +12,7 @@ import zipfile
 from collections import OrderedDict
 from collections.abc import AsyncIterator
 from pathlib import Path
-from typing import IO, TYPE_CHECKING, Annotated, Any, cast
+from typing import IO, TYPE_CHECKING, Annotated, Any
 from urllib.parse import quote, unquote
 
 import anyio
@@ -22,25 +22,25 @@ from fastapi.responses import FileResponse, StreamingResponse
 from starlette.types import Receive, Scope, Send
 
 from wsp_api import archive
-from wsp_api.errors import ApiError, error_response, errors
+from wsp_api.errors import ApiError, error_response, errors, storage_unavailable
 from wsp_api.offload import RETRY_AFTER, Offload
 from wsp_api.originals import (
     ARCHIVES,
     INLINE,
     MEDIA_TYPES,
-    PREVIEW_SIZE,
     PREVIEWABLE,
     display_name,
     stored_file,
 )
-from wsp_api.pdfiumlock import PDFIUM
 from wsp_api.schemas import ArchiveListing, ArchiveView
-from wsp_api.tileroutes import add_tile_routes, file_key
+from wsp_api.tilerender import RenderFailed, SourceUnavailable
+from wsp_api.tileroutes import add_tile_routes, file_key, make_renderer
+from wsp_api.tiles import PREVIEW_SIZE
 from wsp_api.views import Library, parse_doc
 from wsp_core.model import DocRecord
 
 if TYPE_CHECKING:
-    from PIL import Image
+    pass
 
 DocIdSegment = Annotated[
     str, PathParam(description="`wsp:<source_id>/<native_id>`, percent-encoded as one segment.")
@@ -156,6 +156,7 @@ def files_router(lib: Library) -> APIRouter:
     # One decode at a time, in its own pool: a 100-megapixel map scan takes seconds and must not hold
     # a `nas` slot that document reads need. Requests beyond the small queue are shed with a 503.
     previews = Offload(workers=1, queue=4, timeout=120.0, name="preview")
+    renderer = make_renderer(lib)
 
     def locate(doc_id: str) -> tuple[DocRecord, Path]:
         did = parse_doc(unquote(doc_id))
@@ -219,7 +220,19 @@ def files_router(lib: Library) -> APIRouter:
 
     async def make_preview(src: Path, out: Path, key: str) -> Path:
         try:
-            return await previews.run(lambda: out if out.is_file() else _render_preview(src, out))
+            if src.suffix.lower() != ".pdf":
+                return await previews.run(lambda: out if out.is_file() else _render_preview(src, out))
+            # A PDF is drawn where its tiles are (wsp_api.tileroutes.make_renderer): in the worker
+            # process when the server runs, so a file that makes pdfium crash or take a gigabyte
+            # ends the worker, not the API. Before 2026-12-02 pdfium rendered the whole page in
+            # this process, and the first tile asked of a sheet would have started that.
+            try:
+                data = await renderer.preview(src, key)
+            except RenderFailed as exc:
+                raise ApiError(404, "no_preview", f"the file could not be previewed: {exc}") from None
+            except SourceUnavailable:
+                raise storage_unavailable() from None
+            return await previews.run(lambda: _keep(data, out))
         except ApiError as exc:
             if exc.code == "no_preview":
                 failed[key] = (time.monotonic() + PREVIEW_FAILED_TTL, exc.message)
@@ -250,7 +263,7 @@ def files_router(lib: Library) -> APIRouter:
             task.add_done_callback(lambda t: made(key, t))
         return await asyncio.shield(task)
 
-    add_tile_routes(r, lib, locate, preview_of)
+    add_tile_routes(r, lib, locate, preview_of, renderer)
 
     listings = archive.Listings()
     # A metadata XML file is parsed whole (gNATSGO's is 7 MB): one at a time, like previews.
@@ -387,15 +400,27 @@ def attachment(name: str) -> str:
     return f"attachment; filename=\"{plain}\"; filename*=UTF-8''{quote(name, safe='')}"
 
 
+def _keep(data: bytes, out: Path) -> Path:
+    """Write a preview made elsewhere to its place in the cache, whole or not at all."""
+    out.parent.mkdir(parents=True, exist_ok=True)
+    tmp = out.with_name(f"{out.name}.{os.getpid()}.tmp")
+    try:
+        tmp.write_bytes(data)
+        tmp.replace(out)
+    finally:
+        tmp.unlink(missing_ok=True)
+    return out
+
+
 def _render_preview(src: Path, out: Path) -> Path:
+    """The preview of an image (a TIFF scan, a JPEG, a PNG), decoded with Pillow in this process."""
     from PIL import Image  # imported on use: only previews need it
 
     Image.MAX_IMAGE_PIXELS = 400_000_000  # USGS map scans run to ~100 megapixels; still a bomb guard
     out.parent.mkdir(parents=True, exist_ok=True)
     tmp = out.with_name(f"{out.name}.{os.getpid()}.tmp")
     try:
-        img = _pdf_first_page(src) if src.suffix.lower() == ".pdf" else Image.open(src)
-        with img:
+        with Image.open(src) as img:
             img.draft("RGB", (PREVIEW_SIZE, PREVIEW_SIZE))  # JPEG: decode at a reduced scale
             img.thumbnail((PREVIEW_SIZE, PREVIEW_SIZE))
             img.convert("RGB").save(tmp, "JPEG", quality=85, optimize=True)
@@ -405,24 +430,3 @@ def _render_preview(src: Path, out: Path) -> Path:
     finally:
         tmp.unlink(missing_ok=True)
     return out
-
-
-def _pdf_first_page(src: Path) -> Image.Image:
-    """Page 1 rendered so its long side is :data:`PREVIEW_SIZE` (a USGS map sheet is one page)."""
-    import pypdfium2 as pdfium
-
-    with PDFIUM:  # pdfium runs in one thread at a time (wsp_api.tilerender)
-        try:
-            pdf = pdfium.PdfDocument(src)
-        except pdfium.PdfiumError as exc:
-            raise ValueError(f"unreadable PDF: {exc}") from exc
-        try:
-            if len(pdf) == 0:
-                raise ValueError("the PDF has no pages")
-            page = pdf[0]
-            width, height = page.get_size()  # points
-            scale = min(PREVIEW_SIZE / max(width, height, 1.0), 4.0)
-            bitmap = page.render(scale=scale)  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
-            return cast("Image.Image", bitmap.to_pil())  # pyright: ignore[reportUnknownMemberType]
-        finally:
-            pdf.close()
