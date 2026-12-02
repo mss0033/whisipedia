@@ -256,8 +256,10 @@ def test_a_permanent_failure_dies_at_once_and_is_held_for_its_gap(tmp_path: Path
     for kind in (JobKind.DISCOVER, JobKind.HEALTH_PROBE):
         dead = orch.queue.jobs(status=JobStatus.DEAD, kind=kind)
         assert [j.attempts for j in dead] == [1], kind
-    alert = [r for r in orch.store.open_alerts() if r["key"] == "job-dead:discover:src"]
-    assert "failed permanently" in str(alert[0]["message"])
+    # No alert of its own: the cause has one for every source it holds up (test_orch_owner_action).
+    assert [k for k in orch.alerter.open_keys() if k.startswith(("job-dead:", "owner-action:"))] == [
+        "owner-action:owner-action"
+    ]
     for _ in range(23):  # job_retry_gap (1 h) alone brought it back every hour
         clock.advance(timedelta(hours=1))
         orch.run_pending()
@@ -273,4 +275,4 @@ def test_a_permanent_failure_dies_at_once_and_is_held_for_its_gap(tmp_path: Path
     orch.run_pending()
     assert len(orch.queue.jobs(kind=JobKind.DISCOVER)) == 2
     assert world.vault.current("src") is not None
-    assert "job-dead:discover:src" not in orch.alerter.open_keys()
+    assert not [k for k in orch.alerter.open_keys() if k.startswith(("job-dead:", "owner-action:"))]

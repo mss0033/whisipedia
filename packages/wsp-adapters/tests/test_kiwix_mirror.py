@@ -115,8 +115,14 @@ def test_a_book_without_any_known_checksum_blocks_the_release(tmp_path: Path) ->
     spec = make_spec("kiwix-ifixit", {"adapter": "kiwix-opds", "selector": {"name": "ifixit_en_all"}})
     ctx = make_ctx(spec, fetcher(), tmp_path / "work")
     # Owner action, not a fetch failure: the orchestrator does not retry it within hours (2026-11-04 trawl).
-    with pytest.raises(OwnerActionRequiredError, match="no Kiwix checksum saved"):
+    with pytest.raises(OwnerActionRequiredError, match="no Kiwix checksum saved") as raised:
         KiwixMirrorAdapter(dirs=[tmp_path]).discover(ctx)
+    # One cause for every Kiwix source in this state, and what it is: the orchestrator keeps one
+    # alert for the cause, not one a source (255 of 347 open alerts on 2026-11-28).
+    assert raised.value.cause == "kiwix-checksum"
+    assert "closed to crawlers" in raised.value.standing
+    assert "manual page" in raised.value.standing
+    assert "kiwix-ifixit" not in raised.value.standing, "the same sentence for every source"
 
 
 def test_only_a_well_formed_checksum_of_that_file_is_trusted(tmp_path: Path) -> None:

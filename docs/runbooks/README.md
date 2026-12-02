@@ -13,6 +13,7 @@ Step-by-step procedures for the owner (PLAN §12.6). Start with `wsp doctor`.
 | [Move the bulk index files to the NAS](move-to-nas.md) | Freeing the PC disk (ADR-0011) |
 | [Document collections (lanes)](document-collections.md) | A lane stopped, skipped an item, or needs a re-run |
 | [Downloading by hand](manual-downloads.md) | A source whose host disallows crawlers (GeoNames, GEBCO): three steps |
+| [Alerts](alerts.md) | Reading the digest, acknowledging a known alert, the one alert per owner-action cause |
 | [Diagnostic run logs](diagnostic-logs.md) | A job was slow or failed and you want to know which step and why |
 
 Restoring from a second copy is not written yet: there is no second copy (decision D2). When one

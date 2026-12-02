@@ -30,6 +30,7 @@ from pathlib import Path
 from typing import cast
 from urllib.parse import urlparse
 
+from wsp_core.errors import OwnerActionRequiredError
 from wsp_core.model import Generation, ReleaseRef, ReleaseState, SourceSpec
 from wsp_core.ports import Fetcher, GenerationDependencies, Ledger, SourceAdapter, Vault
 from wsp_orchestrator.alerts import Alert, Alerter, AlertSink, Severity
@@ -199,6 +200,10 @@ def _host(ref: ReleaseRef) -> str | None:
 
 
 _STUCK_PREFIX = "job-stuck:"
+OWNER_PREFIX = "owner-action:"  # + the cause: the one alert for every job that waits for the owner
+OWNER_LOG_EVERY = timedelta(days=1)  # one "waits for the owner" line a source in this time
+OWNER_STALE_MIN = timedelta(days=3)  # a member not seen failing that way for this long is dropped
+OUTCOME_WAITS = "waits"  # jobs_total{outcome}: died waiting for the owner; not "error"
 STEP_SETTLES = timedelta(minutes=5)
 """A step younger than this is not yet "running" for a ``stuck:`` alert: it may be a try for a busy
 lock, over in seconds (see ``check_stuck_releases``)."""
@@ -292,6 +297,14 @@ class Orchestrator:
         self._threads: set[threading.Thread] = set()
         self._active: dict[int, tuple[Job, float]] = {}  # job id -> (job, monotonic start)
         self._daemon_lock: int | None = None
+        # Jobs that wait for the owner, by alert key ("owner-action:<cause>"): member ("kind:key") ->
+        # when it last failed that way. Job threads write it: always under _owner_lock (not _lock,
+        # which the claim loop holds; the alert is written under this one).
+        self._owner_lock = threading.Lock()
+        self._owner_waiting: dict[str, dict[str, datetime]] = {}
+        self._owner_standing: dict[str, str] = {}
+        self._owner_dirty: set[str] = set()  # alert keys whose alert does not say the list yet
+        self._owner_logged: dict[tuple[str, str], datetime] = {}
         self._metrics_at: float | None = None  # monotonic time of the last metrics write
         self._watchdog_at: float | None = None
 
@@ -314,6 +327,7 @@ class Orchestrator:
         restarted = unclean and before is not None and boot is not None and before != boot
         if boot is not None and boot != before:
             self.store.set_meta(_BOOT_ID, boot)
+        self._owner_load(now)
         recovered = self.queue.recover(now, all_running=True)
         crashed = self.pipeline.recover_crashes(machine_restarted=restarted)
         cleared = self.pipeline.clear_stale_errors()
@@ -541,6 +555,7 @@ class Orchestrator:
     def execute(self, job: Job) -> None:
         started = time.monotonic()
         outcome = "error"
+        left = False  # whether the job ended in a way that takes it off the waits-for-the-owner list
         with self._lock:
             self._active.setdefault(job.id, (job, started))
         try:
@@ -554,6 +569,7 @@ class Orchestrator:
                 case Handled.CANCEL:
                     self.queue.cancel(job, now, result.note or "cancelled")
             outcome = result.status.value
+            left = result.status is not Handled.DEFER  # it ended, and not waiting for the owner
         except Exception as exc:
             now = self.clock.now()
             kind = classify(exc, storage_available=self.wiring.storage_available)
@@ -580,23 +596,36 @@ class Orchestrator:
             self.queue.fail(
                 job, now, f"{type(exc).__name__}: {exc}", retry_at=retry_at, hold_until=hold_until
             )
+            if isinstance(exc, OwnerActionRequiredError) and retry_at is None:
+                # A condition only the owner ends, known and the same for many sources: one standing
+                # alert for the cause, one line a day for the source, and neither a traceback nor a
+                # job-dead alert of its own. The dead row above stays: its hold is what keeps the
+                # job from coming back before permanent_retry_gap.
+                outcome = OUTCOME_WAITS
+                self._owner_waits(job, exc, now)
+                return
             log.exception("job failed", extra={"fields": {"kind": job.kind.value, "key": job.key}})
             if retry_at is None:
                 if hold_until is not None:
+                    # No date in the text: the alert is raised once and stays for weeks, so "not
+                    # tried again before 2026-11-16" was read on 11-28 (126 such alerts).
+                    gap = self.settings.permanent_retry_gap.total_seconds() / 3600
                     message = (
                         f"{job.kind.value} {job.key} failed permanently: {exc};"
-                        f" not tried again before {hold_until:%Y-%m-%d %H:%M} UTC"
+                        f" it is tried again every {gap:g} h"
                     )
                 else:
                     message = f"{job.kind.value} {job.key} gave up after {job.attempts} attempts: {exc}"
-                self.alerter.raise_(
-                    Alert(
-                        key=f"job-dead:{job.kind.value}:{job.key}",
-                        severity=Severity.WARNING,
-                        message=message,
-                        data={"kind": job.kind.value, "key": job.key},
-                    )
+                dead = Alert(
+                    key=f"job-dead:{job.kind.value}:{job.key}",
+                    severity=Severity.WARNING,
+                    message=message,
+                    data={"kind": job.kind.value, "key": job.key},
                 )
+                # Open already: it says what the job died of this time, not the first time.
+                if not self.alerter.raise_(dead):
+                    self.alerter.refresh(dead)
+                left = True  # it died of something else: no longer (only) the owner's to end
         finally:
             with self._lock:
                 self._active.pop(job.id, None)
@@ -617,6 +646,148 @@ class Orchestrator:
             )
         if outcome == "done":
             self.alerter.resolve(f"job-dead:{job.kind.value}:{job.key}")
+        if left:
+            self._owner_left(job)
+
+    # --- jobs that wait for the owner -------------------------------------------------------------
+
+    def _owner_load(self, now: datetime) -> None:
+        """At start: who waited for the owner when the daemon last ran (the open ``owner-action:``
+        alerts list them). Each stays until its job ends another way or :meth:`_owner_prune`."""
+        with self._owner_lock:
+            self._owner_waiting.clear()
+            self._owner_dirty.clear()
+            for row in self.store.open_alerts():
+                key = str(row["key"])
+                if not key.startswith(OWNER_PREFIX):
+                    continue
+                try:
+                    data = json.loads(str(row["data_json"]))
+                except ValueError:
+                    data = None
+                fields = cast(dict[str, object], data) if isinstance(data, dict) else {}
+                listed = fields.get("members")
+                # Only what this code wrote: a list of "kind:key". Anything else is not a member
+                # (a string would be read letter by letter, and stop every start).
+                members = (
+                    [m for m in cast(list[object], listed) if isinstance(m, str) and ":" in m]
+                    if isinstance(listed, list)
+                    else []
+                )
+                self._owner_waiting[key] = dict.fromkeys(members, now)
+                self._owner_standing[key] = str(fields.get("standing") or "")
+                if not members:  # an alert that names nobody is closed; it opens again with its first
+                    self._owner_dirty.add(key)
+            self._owner_flush()
+
+    def _owner_waits(self, job: Job, exc: OwnerActionRequiredError, now: datetime) -> None:
+        """A job died of a condition only the owner ends: it joins the alert of that cause."""
+        key = OWNER_PREFIX + exc.cause
+        member = f"{job.kind.value}:{job.key}"
+        fields = {"kind": job.kind.value, "key": job.key, "cause": exc.cause}
+        with self._owner_lock:
+            waiting = self._owner_waiting.setdefault(key, {})
+            if member not in waiting or (exc.standing and self._owner_standing.get(key) != exc.standing):
+                self._owner_dirty.add(key)
+            waiting[member] = now
+            if exc.standing:
+                self._owner_standing[key] = exc.standing
+            said = self._owner_logged.get((key, job.key))
+            if said is None or now - said >= OWNER_LOG_EVERY:
+                self._owner_logged[(key, job.key)] = now
+                log.info("job waits for the owner", extra={"fields": {**fields, "error": str(exc)}})
+            else:
+                log.debug("job waits for the owner", extra={"fields": fields})
+            # A store write only when the list changes (or someone closed the alert): 254 jobs a day
+            # fail this way, and the row is not rewritten for each.
+            if key not in self._owner_dirty and not self.store.alert_is_open(key):
+                self._owner_dirty.add(key)
+            self._owner_flush()
+        # The alert this job had of its own, from before the cause had one (or from another failure
+        # that is not what stops it now). Only once the alert of the cause says so: were that write
+        # to fail, the source would be in no alert at all.
+        self.alerter.resolve(f"job-dead:{job.kind.value}:{job.key}")
+
+    def _owner_left(self, job: Job) -> None:
+        """The job ended some other way (done, cancelled, dead of another failure): it waits for
+        the owner no longer. Costs a dictionary lookup for every other job."""
+        member = f"{job.kind.value}:{job.key}"
+        with self._owner_lock:
+            changed = False
+            for key, waiting in self._owner_waiting.items():
+                if waiting.pop(member, None) is not None:
+                    self._owner_dirty.add(key)
+                    changed = True
+            if changed:  # what an earlier failed write left unsaid is the watchdog's, not this job's
+                self._owner_flush()
+
+    def _owner_prune(self, now: datetime) -> None:
+        """Every watchdog pass: write what an earlier failed write left unsaid, and drop the members
+        whose job is gone for good: not seen failing that way for three retry gaps, with no job
+        queued or running and no place in the schedule (a source retired from the registry). Nothing
+        else would ever take such a member off the list. Time alone is not enough: while the queue
+        stands still for days (a full NAS outage, a paused daemon's backlog) everybody still waits."""
+        limit = max(3 * self.settings.permanent_retry_gap, OWNER_STALE_MIN)
+        with self._owner_lock:
+            old = {m for w in self._owner_waiting.values() for m, seen in w.items() if now - seen > limit}
+            if old:
+                scheduled = {f"{e.kind.value}:{e.key}" for e in self.scheduler.entries()}
+                gone = {m for m in old - scheduled if not self._owner_queued(m)}
+                for key, waiting in self._owner_waiting.items():
+                    stale = sorted(gone & waiting.keys())
+                    for member in stale:
+                        del waiting[member]
+                    if stale:
+                        self._owner_dirty.add(key)
+                        log.info(
+                            "jobs no longer wait for the owner",
+                            extra={"fields": {"alert": key, "gone": stale}},
+                        )
+            for mark, said in list(self._owner_logged.items()):
+                if now - said > limit:
+                    del self._owner_logged[mark]
+            if self._owner_dirty:
+                self._owner_flush()
+
+    def _owner_queued(self, member: str) -> bool:
+        kind, _, key = member.partition(":")
+        try:
+            return self.queue.active(JobKind(kind), key) is not None
+        except ValueError:  # not a kind of job this code knows
+            return False
+
+    def _owner_flush(self) -> None:
+        """Make the alert of every cause whose list changed say who waits now (call with
+        ``_owner_lock`` held). A cause stays marked until its write went through: a write that
+        fails (the database busy) is made again at the next change or watchdog pass, so what the
+        daemon knows and what the alert says cannot stay apart.
+
+        The alert is opened with its first member (and delivered to the sinks then, once), rewritten
+        in place while it is open (the day it was raised stays: its age is the age of the condition),
+        resolved with its last. Every source is named in the text: the text is what an acknowledgement
+        covers (``wsp alerts ack``), so a source that joins or leaves ends it."""
+        for key in sorted(self._owner_dirty):
+            members = sorted(self._owner_waiting.get(key, {}))
+            if not members:
+                self.alerter.resolve(key)
+                self._owner_waiting.pop(key, None)
+                self._owner_dirty.discard(key)
+                continue
+            cause = key.removeprefix(OWNER_PREFIX)
+            sources = sorted({m.split(":", 1)[1] for m in members})
+            standing = self._owner_standing.get(key) or "Only the owner can clear it."
+            alert = Alert(
+                key=key,
+                severity=Severity.WARNING,
+                message=(
+                    f"{len(sources)} source(s) wait for the owner ({cause}). {standing}"
+                    f" Waiting: {', '.join(sources)}."
+                ),
+                data={"cause": cause, "standing": standing, "sources": sources, "members": members},
+            )
+            if not self.alerter.raise_(alert):
+                self.alerter.refresh(alert, data_too=True)  # the members are read back at the next start
+            self._owner_dirty.discard(key)
 
     # --- owner actions -------------------------------------------------------------------------
 
@@ -1149,6 +1320,10 @@ class Orchestrator:
                 )
         self.check_stuck_releases(now)
         self._check_rss()
+        try:  # last, and never in the way of the checks above
+            self._owner_prune(now)
+        except Exception:
+            log.exception("could not bring the owner-action alerts up to date")
 
     def check_stuck_releases(self, now: datetime | None = None) -> list[str]:
         """``stuck:<release>`` for a release that has not left its state for ``stuck_after``.

@@ -649,6 +649,16 @@ def saved_checksum(file_name: str, dirs: Sequence[Path]) -> str | None:
     return None
 
 
+CHECKSUM_CAUSE = "kiwix-checksum"
+CHECKSUM_STANDING = (
+    "Kiwix's own hosts are closed to crawlers by robots.txt (since 2026-10), so a ZIM is taken from an"
+    " official mirror only against Kiwix's own .sha256, which a robot may not fetch: the owner saves it"
+    " by hand from the daily manual page (kind kiwix-checksums). A source leaves this list when its"
+    " checksum is saved and its next discovery goes through."
+)
+"""The standing condition every Kiwix source without a saved checksum is in (one alert for all)."""
+
+
 def official_checksum_url(entry: OpdsEntry) -> str:
     return f"{OFFICIAL_BASE}zim/{entry.category}/{entry.file_name}.sha256"
 
@@ -708,7 +718,9 @@ class KiwixMirrorAdapter(KiwixOpdsAdapter):
             # Never a release without a book it had: the owner's checksum is needed first.
             raise OwnerActionRequiredError(
                 f"{spec.id}: no Kiwix checksum saved for any listed file of {', '.join(pick.unverifiable)};"
-                " it is on the owner's daily manual page"
+                " it is on the owner's daily manual page",
+                cause=CHECKSUM_CAUSE,
+                standing=CHECKSUM_STANDING,
             )
         if not pick.chosen:
             return []

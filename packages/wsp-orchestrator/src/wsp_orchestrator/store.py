@@ -566,14 +566,19 @@ class StateStore:
             )
             return True
 
-    def refresh_alert(self, key: str, message: str, data: Mapping[str, object]) -> bool:
+    def refresh_alert(
+        self, key: str, message: str, data: Mapping[str, object], *, data_too: bool = False
+    ) -> bool:
         """Give an open alert another text. ``raised_at`` and the severity stay (it is the same
         alert, not a new one). True if a row changed: not for a resolved or unknown key, nor for
-        the text it has already."""
+        the text it has already (``data_too``: nor for the text and the data it has already; for an
+        alert whose data is read back, as the members of an ``owner-action:`` alert are)."""
+        packed = _dumps(data)
         with self.tx() as c:
             cur = c.execute(
-                "UPDATE alerts SET message=?, data_json=? WHERE key=? AND resolved_at IS NULL AND message<>?",
-                (message, _dumps(data), key, message),
+                "UPDATE alerts SET message=?, data_json=? WHERE key=? AND resolved_at IS NULL"
+                " AND (message<>? OR (? AND data_json<>?))",
+                (message, packed, key, message, data_too, packed),
             )
             return cur.rowcount == 1
 

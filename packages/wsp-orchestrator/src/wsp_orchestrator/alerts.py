@@ -105,9 +105,12 @@ class Alerter:
                 log.exception("alert sink failed", extra={"fields": {"alert": alert.key}})
         return True
 
-    def refresh(self, alert: Alert) -> bool:
+    def refresh(self, alert: Alert, *, data_too: bool = False) -> bool:
         """Rewrite the text of an alert that is open (it describes something that moved on). Not
-        delivered to the sinks and not a new alert: the date it was raised stays."""
+        delivered to the sinks and not a new alert: the date it was raised stays. ``data_too``: also
+        when only its data is new."""
+        if data_too:
+            return self.store.refresh_alert(alert.key, alert.message, alert.data, data_too=True)
         return self.store.refresh_alert(alert.key, alert.message, alert.data)
 
     def restate(self, alert: Alert, *, lower: bool = False) -> bool:

@@ -49,7 +49,17 @@ class NotFoundError(FetchError):
 
 class OwnerActionRequiredError(FetchError):
     """Only the owner can unblock this (a checksum to save from the daily manual page, a file to
-    fetch by hand): retrying within minutes or hours learns nothing (2026-11-04 trawl, pattern 5)."""
+    fetch by hand): retrying within minutes or hours learns nothing (2026-11-04 trawl, pattern 5).
+
+    ``cause`` names the condition, one name for every source it holds up (``kiwix-checksum``): the
+    orchestrator keeps one alert ``owner-action:<cause>`` listing them, not an alert, a dead-job
+    report and a traceback for each, each day (254 of each a day on 2026-11-28, one cause).
+    ``standing`` says in a sentence what the condition is and what ends it, for that alert."""
+
+    def __init__(self, *args: object, cause: str = "owner-action", standing: str = "") -> None:
+        super().__init__(*args)
+        self.cause = cause
+        self.standing = standing
 
 
 class ChecksumMismatchError(FetchError):
