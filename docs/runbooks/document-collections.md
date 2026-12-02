@@ -116,8 +116,53 @@ restart, SIGTERM, an OOM) keeps its whole downloads too: a file under a document
 `_incoming/<source>/<cycle>/` (or the format the screen renamed it to, `x.docx` for `x.pdf`) is
 screened in place when it has the listed size and MD5, or, where the listing gives neither, when it
 is younger than 180 days. A `.partial` is never taken, nor a zipped PDF (ITU) that may not have been
-unpacked; `--refetch KEY` downloads a document again regardless. The ingest reads the staging record once a run
-and skips what an earlier slice adopted without counting it against `--max-seconds`.
+unpacked; `--refetch KEY` downloads a document again regardless.
+
+**A resumed ingest slice** costs what its new files cost. The ingest reads the staging record once a
+run and lists each directory once (the version's folder in `_incoming` and the directories in it
+that the plan has names in, such as `meta/`; the staging directories). It asks the share about a
+file by name when it adopts it, when no listing shows it, and when a listing shows its name in
+another form; and, as before, about every file of a version nothing of which is staged yet, of a
+version folder named `latest` (its date is its newest file's), and under `--dry-run`. Until
+2026-12-02 every slice asked about every planned file, two to five calls each, before its first new
+file: text-creation-partnership `2026-11-10.a` (48,915 files, 5.1 hours of adoption in all) took 171
+one-hour slices, 134 of which adopted nothing. What is checked where:
+
+* A file counts as adopted by an earlier slice only when the staging record names it (the vault
+  writes an entry after it has hashed, verified and published the file), the staging directory's
+  listing has its name and no `.adopting` name beside it, it is not back in `_incoming`, and the
+  record answers the plan's checksum. Any other file goes through the vault's own per-file checks: a
+  file published but not yet recorded when a run was killed is hashed again.
+* An adopted file removed from staging is not in the listing: the share is asked for that one name,
+  the file is `missing`, the version is not complete (exit 4) and nothing is sealed.
+* The seal, unchanged, refuses a staging directory that does not hold exactly the recorded files, or
+  a recorded file whose size changed, and signs nothing then (exit 1).
+* **Later than before:** a staged file cut short after it was adopted. Each slice used to ask for
+  every recorded file's size and failed at once; a listing gives names, not sizes, and a size is one
+  call per file. It is now found only by the seal, after the remaining slices have run: the version
+  fails there (`size changed since ingest`), and nothing is signed. A staged file whose bytes changed
+  at the same size was never found by a slice, before or now: the scrub re-hashes.
+* A copy in `_incoming` whose name differs from the plan's only by case or Unicode form (the share
+  answers to both) is asked for by name, as every file used to be.
+* A version nothing of which is staged is checked whole (every file's size, and that it has settled)
+  before anything is adopted. In a version already being adopted, a waiting file's size and settle
+  time are checked when its turn comes: the files before it are adopted, the run stops at it (exit 4,
+  `stopped at <name>: size-mismatch ...`) and the next run checks it again. `--dry-run` checks every
+  waiting file. In `--json`, waiting files that no run has looked at yet are counted under
+  `states.unchecked`, not `states.complete`.
+* A run hands its first file to the vault whatever `--max-seconds` says (one file a run, not one a
+  version): the first plan of a very large version (one call per file, on the slice's clock; about
+  514,000 files an hour at 7 ms) would otherwise leave no time for a first file, in every slice.
+  This is not a promise that every slice adopts something: a version that is not complete is not
+  begun, and a run stops without adopting when the first waiting file is short, settling or being
+  downloaded.
+* The text report counts as `done` only files that are staged or were looked at; the others are
+  named in the note (`N waiting, not looked at yet`), and `--json` leaves them out of `verifiable`.
+
+What a resumed slice still pays that grows with the files already adopted, none of it a call per
+file: reading the plan and the staging record (both whole), the listings (7.3 s for 48,914 names),
+and each rewrite of the staging record by the vault (every 500 new files or 60 s), which reads and
+writes the whole record and compares each new name with every recorded one.
 
 ### Lanes: `tools/lanes/lane-run.sh`
 

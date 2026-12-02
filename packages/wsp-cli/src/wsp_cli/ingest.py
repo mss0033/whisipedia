@@ -26,6 +26,9 @@ only when every planned file is complete (or already staged by an earlier, inter
 
 Idempotent and resumable: sealed generations are skipped, staged files are recognised (a staged file
 that differs from a re-fetched one is replaced only by bytes that verify against the plan's checksum).
+A resumed slice (``--max-seconds``) costs what its new files cost: what earlier slices adopted is
+known from the staging record and one listing per directory, with no call to the share per file (see
+:meth:`Ingestor._classify` and :meth:`Ingestor._adopt_all` for what is checked where).
 Nothing is ever deleted; files that fail verification stay where they are. ``run(version=...)`` (``wsp
 ingest --source S --version V``) plans and ingests that one incoming version, so a lane learns whether
 *its* cycle landed and one stuck version cannot fail the others. Kiwix multi-book sources (a bundle
@@ -67,6 +70,7 @@ import os
 import re
 import tempfile
 import time
+import unicodedata
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -77,10 +81,12 @@ from typing import Any, TextIO, cast
 from wsp_adapters.kiwix import KiwixOpdsAdapter, Selector, checksum_dirs, saved_checksum
 from wsp_cli import nasretry
 from wsp_core import diag
+from wsp_core.checksums import normalize_algorithm
 from wsp_core.model import Checksum, Generation, SourceSpec, SourceStatus
 from wsp_core.ports import Ctx, Fetcher
 from wsp_vault.atomic import IntegrityError
 from wsp_vault.docs import write_library_docs
+from wsp_vault.manifest import ManifestEntry
 from wsp_vault.vault import ADOPTING_SUFFIX, FileVault, VaultError, read_staging
 
 ARXIV_SOURCE = "arxiv"
@@ -111,6 +117,7 @@ class FileState(StrEnum):
 
 
 DONE_STATES = frozenset({FileState.COMPLETE, FileState.STAGED})
+UNCHECKED = "unchecked"  # in the JSON report's states: in _incoming by the listing, not yet looked at
 
 
 ATOMIC_LANE = "collections"  # written by `wsp collections fetch`: renamed into place only when complete
@@ -198,6 +205,11 @@ class FilePlan:
     state: FileState
     checksums: tuple[Checksum, ...] = ()
     note: str = ""
+    # COMPLETE by the folder's listing only (there, no control file beside it): its size and its
+    # settle time are checked when its turn to be adopted comes (:meth:`Ingestor._classify`).
+    deferred: bool = False
+    # STAGED under its own name, with no ``.adopting`` leftover beside it and no incoming copy.
+    staged_whole: bool = False
 
     @property
     def verifiable(self) -> bool:
@@ -218,6 +230,11 @@ class VersionPlan:
     def count(self, *states: FileState) -> int:
         return sum(f.state in states for f in self.files)
 
+    def checked(self) -> list[FilePlan]:
+        """The files that are staged, or in ``_incoming`` and found complete by a look at them (not
+        the ``deferred`` ones, which only a listing has seen): what the reports call done."""
+        return [f for f in self.files if f.state in DONE_STATES and not f.deferred]
+
     @property
     def complete(self) -> bool:
         return bool(self.files) and all(f.state in DONE_STATES for f in self.files)
@@ -227,6 +244,12 @@ class VersionPlan:
         return sum(f.target.size or 0 for f in self.files)
 
     def to_json(self) -> dict[str, object]:
+        # A waiting file whose size and settle time were left for its turn (``deferred``) is not
+        # reported "complete": nothing has checked it. It has its own count, "unchecked".
+        unchecked = sum(f.deferred for f in self.files)
+        states = {s.value: self.count(s) for s in FileState}
+        states[FileState.COMPLETE.value] -= unchecked
+        states[UNCHECKED] = unchecked
         return {
             "source_id": self.source_id,
             "generation_id": self.generation_id,
@@ -234,9 +257,9 @@ class VersionPlan:
             "status": self.status.value,
             "reason": self.reason,
             "files": len(self.files),
-            "states": {s.value: self.count(s) for s in FileState if self.count(s)},
-            "verifiable": sum(f.verifiable for f in self.files if f.state in DONE_STATES),
-            "unverifiable": sum(not f.verifiable for f in self.files if f.state in DONE_STATES),
+            "states": {name: n for name, n in states.items() if n},
+            "verifiable": sum(f.verifiable for f in self.checked()),
+            "unverifiable": sum(not f.verifiable for f in self.checked()),
             "planned_bytes": self.bytes,
             "ignored_files": self.ignored,
             "promoted": self.promoted,
@@ -286,6 +309,115 @@ def _is_bundle(spec: SourceSpec) -> bool:
         return False
 
 
+@dataclass(slots=True)
+class _Incoming:
+    """One incoming version folder, listed once: which planned names are there, which have an aria2
+    control file beside them, and how many other files there are."""
+
+    present: set[str] = field(default_factory=set[str])
+    downloading: set[str] = field(default_factory=set[str])
+    ignored: int = 0
+    # Planned names that a directory lists in another form (:func:`_fold`), as a file or as a control
+    # file: the listing cannot say which planned file that is, so the share is asked by name.
+    twins: set[str] = field(default_factory=set[str])
+
+
+def _fold(name: str) -> str:
+    """One form for the names a case-insensitive share takes for the same file (``Doc.pdf`` and
+    ``doc.pdf``; a composed and a decomposed accent)."""
+    return unicodedata.normalize("NFC", unicodedata.normalize("NFD", name).casefold())
+
+
+def _scan_incoming(folder: Path, prefix: str, wanted: set[str], found: _Incoming, *, count: bool) -> None:
+    """One directory of an incoming version folder into ``found``. ``wanted``: the planned names in
+    it, without ``prefix`` (the directory's path inside the version folder, ``""`` or ``meta/``).
+    ``count``: other regular files are counted as ignored. No such directory: nothing is there."""
+    folded: dict[str, list[str]] | None = None
+    try:
+        with os.scandir(folder) as entries:
+            for entry in entries:
+                name = entry.name
+                control = name.endswith(CONTROL_SUFFIX) and name.removesuffix(CONTROL_SUFFIX) in wanted
+                if control:
+                    found.downloading.add(prefix + name.removesuffix(CONTROL_SUFFIX))
+                if name in wanted:
+                    found.present.add(prefix + name if prefix else name)
+                    continue
+                if not control:
+                    if folded is None:
+                        folded = {}
+                        for planned in wanted:
+                            folded.setdefault(_fold(planned), []).append(planned)
+                    other = _fold(name)
+                    for form in (other, other.removesuffix(CONTROL_SUFFIX)):
+                        found.twins.update(prefix + planned for planned in folded.get(form, ()))
+                if count and entry.is_file():
+                    found.ignored += 1
+    except (FileNotFoundError, NotADirectoryError):
+        return
+
+
+def _list_incoming(folder: Path, names: set[str]) -> _Incoming:
+    """``folder`` read once, and once each of its directories that the plan has names in (a
+    collection's catalog is ``meta/documents.jsonl``): no call per file, the entry type comes with
+    the listing. Only planned names are kept, so the memory is the plan's, whatever else is there.
+
+    A name with a ``/`` is not in the folder's own listing. Left out, a catalog once staged was never
+    looked for in ``_incoming`` again: one that came back was sealed over, and one fetched after the
+    seal was not the failure it is for every other file (2026-12-02 second review).
+
+    The share answers to a name whatever its case: a copy fetched again as ``Doc.pdf`` is, for the
+    share, the planned ``doc.pdf``, and a listing compared by exact name would call it an unplanned
+    file and the planned one absent (2026-12-02 review). So an entry that is not a planned name is
+    folded and compared with the folded planned names of its directory (made once per directory, and
+    only when such an entry exists: a folder of nothing but planned names costs no second table).
+    Only the last part of a name is compared with a listing: its directories are opened by the
+    plan's own spelling, which is asking the share by name.
+
+    Other files are counted (``ignored``) in the folder itself only, as before."""
+    nested = {n for n in names if "/" in n}
+    flat = names - nested if nested else names
+    by_dir: dict[str, set[str]] = {}
+    for name in nested:
+        parent, _, last = name.rpartition("/")
+        by_dir.setdefault(parent, set()).add(last)
+
+    def read() -> _Incoming:
+        found = _Incoming()
+        _scan_incoming(folder, "", flat, found, count=True)
+        for parent, wanted in by_dir.items():
+            _scan_incoming(folder / parent, parent + "/", wanted, found, count=False)
+        return found
+
+    return nasretry.retrying(f"list {folder.parent.name}/{folder.name}", read)
+
+
+def _list_files(folder: Path) -> set[str] | None:
+    """The names of the regular files in ``folder``, read once; ``None`` when there is no such folder."""
+
+    def read() -> set[str] | None:
+        try:
+            with os.scandir(folder) as entries:
+                return {entry.name for entry in entries if entry.is_file()}
+        except (FileNotFoundError, NotADirectoryError):
+            return None
+
+    return nasretry.retrying(f"list {folder.name}", read)
+
+
+def _record_answers(entry: ManifestEntry, checksums: Sequence[Checksum]) -> bool:
+    """Whether every checksum the plan gives now was verified against the recorded bytes when they
+    were adopted, or is their recorded SHA-256/BLAKE3 (the rule of ``wsp_vault.vault.staged_entry``,
+    without its call to the share for the file's size: the seal checks every recorded size)."""
+    ours = {"sha256": entry.sha256, "blake3": entry.blake3}
+    verified = {(c.algorithm, c.hexdigest) for c in entry.upstream}
+    for c in checksums:
+        algorithm, digest = normalize_algorithm(c.algorithm), c.hexdigest.strip().lower()
+        if (algorithm, digest) not in verified and ours.get(algorithm) != digest:
+            return False
+    return True
+
+
 class Ingestor:
     def __init__(
         self,
@@ -329,6 +461,9 @@ class Ingestor:
         # line and the plan's reason are all there is.
         self.alert = alert
         self._started = time.monotonic()
+        # Whether this run has handed a file to the vault: the one file a slice takes whatever the
+        # clock says (:meth:`_adopt_all`) is one per run, not one per version.
+        self._handed = False
 
     def _say(self, text: str) -> None:
         PROGRESS.info(text)  # the run log has every progress line, timestamped
@@ -338,10 +473,14 @@ class Ingestor:
 
     # --- planning (read-only) ------------------------------------------------------------------
 
-    def plan(self, source_id: str | None = None, version: str | None = None) -> IngestReport:
+    def plan(
+        self, source_id: str | None = None, version: str | None = None, *, lazy: bool = False
+    ) -> IngestReport:
         """Read-only plan. ``version`` (with ``source_id``): only that incoming version folder, the
         one a lane just fetched; other versions of the source are neither reported nor touched, so
-        one stuck version cannot fail them (audit 2026-10-12, H3)."""
+        one stuck version cannot fail them (audit 2026-10-12, H3). ``lazy`` (an ingest that goes on
+        to adopt): a version an earlier run began adopting has the size and settle checks of its
+        remaining files left for :meth:`_adopt_all` (see :meth:`_classify`)."""
         if version is not None and source_id is None:
             raise ValueError("a version needs its source")
         report = IngestReport(dry_run=True)
@@ -366,7 +505,7 @@ class Ingestor:
         # Not ``version``: the loop variable shadowed the parameter, so the checks below (arXiv, the
         # unplanned folders) ran for the last group's version (2026-10-26 review).
         for (sid, group_version), group in sorted(groups.items()):
-            report.versions.append(self._plan_group(sid, group_version, group))
+            report.versions.append(self._plan_group(sid, group_version, group, lazy=lazy))
         planned_dirs = {(t.source_id, t.version) for t in targets}
         if self.incoming.is_dir():
             for src in sorted(p for p in self.incoming.iterdir() if p.is_dir() and p.name != PLANS_DIR):
@@ -386,7 +525,7 @@ class Ingestor:
             report.versions.extend(plan_arxiv(self.vault, arxiv_root, self.arxiv_state_dir))
         return report
 
-    def _plan_group(self, sid: str, version: str, group: list[Target]) -> VersionPlan:
+    def _plan_group(self, sid: str, version: str, group: list[Target], *, lazy: bool = False) -> VersionPlan:
         versions = tuple(sorted({t.version for t in group}))
         spec = self.specs.get(sid)
         if version == "*":
@@ -395,11 +534,12 @@ class Ingestor:
         else:
             gid = generation_id_for(version)
         vp = VersionPlan(sid, gid, versions)
-        vp.ignored = self._ignored(sid, versions, {t.name for t in group})
+        names = {t.name for t in group}
+        listed = {v: _list_incoming(self.incoming / sid / v, names) for v in versions}
+        vp.ignored = sum(found.ignored for found in listed.values())
         if spec is None:
             vp.status, vp.reason = VersionStatus.SKIPPED, "source is not in the registry"
-            vp.files = [FilePlan(t, self._path(t), FileState.MISSING) for t in group]
-            self._classify(vp, group, staged_dir=None)
+            self._classify(vp, group, listed, staged_dir=None)
             return vp
         if spec.status is SourceStatus.EXCLUDED:
             vp.status, vp.reason = VersionStatus.SKIPPED, "source is excluded"
@@ -409,13 +549,15 @@ class Ingestor:
             vp.generation_id = gid
         if not re.match(r"^[A-Za-z0-9][A-Za-z0-9._-]*$", gid) or gid == "unknown":
             vp.status, vp.reason = VersionStatus.SKIPPED, f"cannot derive a generation id from {version!r}"
-            self._classify(vp, group, staged_dir=None)
+            self._classify(vp, group, listed, staged_dir=None)
             return vp
         lib = self.vault.library_path(sid, gid)
         if (lib / "MANIFEST.json").is_file():
             vp.status = VersionStatus.SEALED
-            self._classify(vp, group, staged_dir=lib)
-            leftovers = sum(f.path.exists() for f in vp.files)
+            self._classify(vp, group, listed, staged_dir=lib)
+            # Every state but these two is of a file that is in _incoming (from the listing; one
+            # ``exists`` per planned file of every sealed version cost a call to the share each).
+            leftovers = sum(f.state not in (FileState.MISSING, FileState.STAGED) for f in vp.files)
             if leftovers:
                 # Adoption renames files out of _incoming, so a file still there after the seal was
                 # fetched again for a sealed version: it was never ingested (2026-10-12 audit, CA-15).
@@ -425,7 +567,7 @@ class Ingestor:
                     f"ingested; fetch again under a new version (wsp collections fetch picks one)"
                 )
             return vp
-        self._classify(vp, group, staged_dir=self.vault.staging_path(sid, gid))
+        self._classify(vp, group, listed, staged_dir=self.vault.staging_path(sid, gid), lazy=lazy)
         if vp.complete:
             vp.status = VersionStatus.READY
         else:
@@ -436,42 +578,131 @@ class Ingestor:
     def _path(self, t: Target) -> Path:
         return self.incoming / t.source_id / t.version / t.name
 
-    def _ignored(self, sid: str, versions: Sequence[str], names: set[str]) -> int:
-        n = 0
-        for v in versions:
-            folder = self.incoming / sid / v
-            if folder.is_dir():
-                n += sum(1 for p in folder.iterdir() if p.is_file() and p.name not in names)
-        return n
-
     def _latest_generation(self, group: Sequence[Target]) -> str:
         mtimes = [p.stat().st_mtime for t in group if (p := self._path(t)).is_file()]
         if not mtimes:
             return "latest"
         return datetime.fromtimestamp(max(mtimes), UTC).strftime("%Y-%m-%d")
 
-    def _classify(self, vp: VersionPlan, group: Sequence[Target], *, staged_dir: Path | None) -> None:
+    def _classify(
+        self,
+        vp: VersionPlan,
+        group: Sequence[Target],
+        listed: Mapping[str, _Incoming],
+        *,
+        staged_dir: Path | None,
+        lazy: bool = False,
+    ) -> None:
+        """The state of every planned file, from one listing per directory (``listed``: the incoming
+        version folders; the staging directories are listed here, once each, when a file is not in
+        ``_incoming``) and a call to the share only for the files that need one.
+
+        Every planned file used to cost two to five calls to the share, in every slice, before the
+        first new file: its ``stat`` and its control file's in ``_incoming``, the staged name and its
+        ``.adopting`` name, and three more in the vault's ``adopt_many`` (the incoming path, the
+        ``.adopting`` name, the staged size). text-creation-partnership ``2026-11-10.a`` (48,915
+        files, 5.1 hours of adoption in all) took 171 one-hour slices, 134 of which adopted nothing,
+        the first four with nothing staged yet; a resumed slice of cia-reading-room ``b0035`` spent
+        482 s on its 10,048 recorded files before 65 s on the 163 new ones (2026-12-02). On the share
+        a ``stat`` of a name that is there took 6.6 ms and of one that is not 74 ms, and an adopted
+        file is asked for by two names that are not; listing all 48,914 names of a folder took 7.3 s.
+
+        * In ``_incoming`` by the listing, a control file beside it: DOWNLOADING, as before.
+        * In ``_incoming`` by the listing: one ``stat`` for its size and settle time
+          (:meth:`_state`). ``lazy``, and an earlier run began adopting this version (something of
+          it is staged): the ``stat`` is left for the moment the file is adopted (``deferred``), so a
+          slice pays for the files it adopts, not for those still waiting. A version nothing of
+          which is staged is checked whole, as before: adoption does not begin while a file is
+          short or still being written.
+        * Not in ``_incoming``, staged by the listing: STAGED, without a call (``staged_whole``
+          unless its ``.adopting`` name is listed: an adoption stopped while hashing, ERA5 2025's
+          precipitation, 2026-10-21, which the vault finishes).
+        * In neither listing: asked for by name as before (:meth:`_state`, then the staged names),
+          so a file removed from staging after it was adopted is MISSING: the version is not
+          complete and nothing is sealed.
+        * Listed in ``_incoming`` in another form than the plan's (``_Incoming.twins``: another
+          case, another Unicode form; the share answers to both): asked for by name before anything
+          else, and the share's answer stands, as it did when every file was asked for. Without
+          this a copy fetched again as ``Doc.pdf`` beside a staged ``doc.pdf`` was "not in
+          ``_incoming``": the staged bytes were taken as adopted and sealed, the new copy left
+          behind (2026-12-02 review).
+
+        What a listing is believed for: that a name is there; and that a planned name is not in
+        ``_incoming``, only when the folder lists no other form of it and the staging listing has
+        it. A name the share lists in a form this cannot fold onto the plan's (a mapped character)
+        is still asked for when it is in no listing, but not when its staged name is listed.
+
+        The sealed generation's directories are listed too (``staged_dir`` the library path): its
+        report's staged and missing counts stay what they were, for one call per directory.
+        """
         files: list[FilePlan] = []
+        pending: list[FilePlan] = []  # in _incoming, no control file: the size and settle check is due
+        folders = {v: self.incoming / vp.source_id / v for v in listed}
+        staged_lists: dict[str, set[str] | None] = {}  # by the directory's path inside the generation
+        resumed = False
         for t in group:
-            path = self._path(t)
-            state, note = self._state(t, path)
-            # Moved into staging by an earlier run: adopted already, or still under its private
-            # ``.adopting`` name because that run was stopped while hashing it (the vault finishes it,
-            # checked against the plan's checksum; ERA5 2025's precipitation, 2026-10-21).
-            if state is FileState.MISSING and staged_dir is not None:
-                staged = staged_dir / t.relpath
-                if staged.is_file() or staged.with_name(staged.name + ADOPTING_SUFFIX).is_file():
-                    state = FileState.STAGED
+            path = folders[t.version] / t.name if t.version in folders else self._path(t)
             checksums = (t.checksum,) if t.checksum is not None else ()
-            files.append(FilePlan(t, path, state, checksums, note))
+            found = listed.get(t.version)
+            if found is not None and t.name in found.twins:
+                state, note = self._state(t, path)  # the share's answer, whatever the listing shows
+                if state is not FileState.MISSING:
+                    files.append(FilePlan(t, path, state, checksums, note))
+                    continue
+            elif found is not None and t.name in found.present:
+                if t.name in found.downloading:
+                    files.append(
+                        FilePlan(t, path, FileState.DOWNLOADING, checksums, "aria2 control file present")
+                    )
+                else:
+                    files.append(FilePlan(t, path, FileState.COMPLETE, checksums))
+                    pending.append(files[-1])
+                continue
+            there: set[str] | None = None
+            if staged_dir is not None:
+                # The staged name as a string: no path object is made for it (one is, above, for
+                # the incoming name, which the plan keeps). This loop runs in every slice.
+                parent, _, name = t.relpath.rpartition("/")
+                if parent not in staged_lists:
+                    staged_lists[parent] = _list_files(staged_dir / parent)
+                there = staged_lists[parent]
+                moving = name + ADOPTING_SUFFIX
+                if there is not None and (name in there or moving in there):
+                    resumed = True
+                    files.append(
+                        FilePlan(t, path, FileState.STAGED, checksums, staged_whole=moving not in there)
+                    )
+                    continue
+            # In no listing. The share is asked for this one name, as it was for every name.
+            state, note = self._state(t, path)
+            f = FilePlan(t, path, state, checksums, note)
+            # ``there`` is None with no staging directory at all (the share's answer for the
+            # directory's own name): nothing is staged in it, and nothing is asked.
+            if state is FileState.MISSING and staged_dir is not None and there is not None:
+                staged = staged_dir / t.relpath
+                whole = staged.is_file()
+                half = staged.with_name(staged.name + ADOPTING_SUFFIX).is_file()
+                if whole or half:
+                    resumed = True
+                    f.state, f.staged_whole = FileState.STAGED, whole and not half
+            files.append(f)
+        for f in pending:
+            if lazy and resumed:
+                f.deferred = True
+            else:
+                f.state, f.note = self._state(f.target, f.path, downloading=False)
         vp.files = files
 
-    def _state(self, t: Target, path: Path) -> tuple[FileState, str]:
+    def _state(self, t: Target, path: Path, *, downloading: bool | None = None) -> tuple[FileState, str]:
+        """The state of one incoming file, asked of the share. ``downloading``: what the folder's
+        listing said of its control file; ``None`` asks for that too."""
         try:
             st = path.stat()
         except FileNotFoundError:
             return FileState.MISSING, ""
-        if path.with_name(path.name + CONTROL_SUFFIX).exists():
+        if downloading is None:
+            downloading = path.with_name(path.name + CONTROL_SUFFIX).exists()
+        if downloading:
             return FileState.DOWNLOADING, "aria2 control file present"
         if t.size is not None and st.st_size != t.size:
             return FileState.SIZE_MISMATCH, f"{st.st_size} of {t.size} bytes"
@@ -518,7 +749,7 @@ class Ingestor:
     def run(
         self, *, source_id: str | None = None, version: str | None = None, dry_run: bool = False
     ) -> IngestReport:
-        report = self.plan(source_id, version)
+        report = self.plan(source_id, version, lazy=not dry_run)
         report.dry_run = dry_run
         changed = False
         promoted: dict[str, set[str]] = {}  # per source: generations ever promoted (ledger read once)
@@ -620,54 +851,111 @@ class Ingestor:
         return True
 
     def _adopt_all(self, vp: VersionPlan) -> bool:
-        """Adopt every file of ``vp`` into staging; ``False`` when ``max_seconds`` ran out first.
+        """Adopt every file of ``vp`` into staging; ``False`` when ``max_seconds`` ran out first, or
+        when a file whose check was left for now (:meth:`_classify`) is not complete after all.
 
         One :meth:`FileVault.adopt_many` call (one thread, so files are read one at a time as
-        before): the staging record is read once per run and rewritten in batches. Files are taken
-        in order of cost: those an earlier run recorded and nothing has touched since (skipped
-        without a read), then new ones, then recorded ones whose incoming copy came back (both
-        copies hashed). Each :meth:`FileVault.adopt` read the whole record twice and rewrote it per
-        new file; a resumed slice of crs-reports (7.9 MB record, 18,257 entries) spent 0.46 s per
-        file only to skip what it had, and aozora's slices re-checked recorded files for an hour
-        and added none (2026-11-05 deep dive). A verified file replaces a different one staged by
-        an interrupted ingest of the same version (re-fetched since: the plan is the newer truth,
-        H2); the vault refuses unverifiable bytes that would replace staged ones either way. The
-        share refused for a moment (ECONNABORTED, EAGAIN): the vault retries the file, and the
-        whole call is tried again (recorded files are skipped; a NARA partition of 401 files failed
-        on one, and its lane fetched it all again, 2026-10-28)."""
+        before): the staging record is read once per run and rewritten in batches. Each
+        :meth:`FileVault.adopt` read the whole record twice and rewrote it per new file; a resumed
+        slice of crs-reports (7.9 MB record, 18,257 entries) spent 0.46 s per file only to skip what
+        it had, and aozora's slices re-checked recorded files for an hour and added none (2026-11-05
+        deep dive).
+
+        **What an earlier run adopted is not handed to the vault again.** Handing it over cost three
+        calls to the share per file (48 ms a file on 2026-12-02; see :meth:`_classify` for the
+        figures), all spent before the first new file. A file is taken as adopted, without a call,
+        only when all of this holds:
+
+        * the staging record names it. The vault writes an entry only after it has hashed the file
+          in staging, verified it and published it under its name, and writes the record whole (a
+          temporary, then a rename), so no entry is ever of bytes that were not verified. The
+          record lives in the staging directory it describes: there is no second journal that
+          could disagree with it;
+        * this run's listing of its staging directory has its name, and no ``.adopting`` name
+          beside it (``staged_whole``);
+        * it is not in ``_incoming`` (a copy that came back is hashed against the staged one);
+        * the record's entry answers every checksum the plan gives now (:func:`_record_answers`).
+
+        Any other file goes to the vault as before, which decides by its own checks: a file
+        published but not recorded (a run killed between the rename and the next write of the
+        record, at most :data:`ADOPT_FLUSH_FILES` files or :data:`ADOPT_FLUSH_SECONDS`) is hashed
+        again and recorded; an ``.adopting`` leftover is finished. Two things the vault checked
+        per file and per slice are now checked once, at the seal, which was already making both
+        checks and signs nothing that fails them (``FileVault._write_manifest``): that every
+        recorded file is in staging (and nothing unrecorded is), and that each still has its
+        recorded size. A recorded file removed between slices is seen sooner than that, by the
+        listing: it is MISSING in the plan and the version is not offered for adoption at all.
+
+        Files are taken in order of cost: new ones, then recorded ones whose incoming copy came back
+        (both copies hashed). A verified file replaces a different one staged by an interrupted
+        ingest of the same version (re-fetched since: the plan is the newer truth, H2); the vault
+        refuses unverifiable bytes that would replace staged ones either way. The share refused for
+        a moment (ECONNABORTED, EAGAIN): the vault retries the file, and the whole call is tried
+        again (recorded files are skipped; a NARA partition of 401 files failed on one, and its lane
+        fetched it all again, 2026-10-28).
+
+        A ``deferred`` file has its size and settle time checked here, just before the vault takes
+        it. One that fails stops the adoption there: the version is INCOMPLETE (exit 4), what was
+        adopted stays recorded, and the next run checks that file again. A file stays ``deferred``
+        until the vault reports it adopted, and what ``todo`` found is kept per try of the call:
+        the first version cleared the mark on the file that failed, the share refused the record's
+        last write, the call was tried again and handed the short file over unchecked; with no
+        checksum in the plan it was adopted (2026-12-02 second review). A deferred file that is
+        gone is handed over all the same: the vault knows whether it adopted it in the try before,
+        and fails on a file that is nowhere.
+
+        **A run's first file is taken whatever the clock says** (one per run, across its versions:
+        ``--max-seconds 0`` over six one-file versions ingested all six when it was one per
+        version): ``max_seconds`` is looked at from the second file on. A version nothing of which
+        is staged is checked whole by the plan, one ``stat`` per file, on the slice's own clock: at
+        7 ms each, some 514,000 files are the whole hour, the slice yielded before its first file,
+        nothing was staged, and the next slice began the same way, for ever (2026-12-02 review).
+        With one file adopted and recorded the next slice is a resumed one, whose plan is the
+        listings."""
         sid, gid = vp.source_id, vp.generation_id
         staging = self.vault.staging_path(sid, gid)
         record = nasretry.retrying(f"read the staging record of {sid}/{gid}", lambda: read_staging(staging))
 
-        def cost(f: FilePlan) -> int:
-            rel = f.target.relpath
-            if rel not in record:
-                return 1
-            return 0 if f.state is FileState.STAGED else 2
+        def adopted(f: FilePlan) -> bool:
+            entry = record.get(f.target.relpath)
+            return (
+                entry is not None
+                and f.state is FileState.STAGED
+                and f.staged_whole
+                and _record_answers(entry, f.checksums)
+            )
 
-        files = sorted(vp.files, key=cost)
-        by_rel = {f.target.relpath: f for f in files}
+        rest = [f for f in vp.files if not adopted(f)]
+        known = len(vp.files) - len(rest)
+        rest.sort(key=lambda f: 2 if f.target.relpath in record else 1)  # stable: plan order within
+        by_rel = {f.target.relpath: f for f in rest}
         stopped = False
+        unready: list[tuple[FilePlan, FileState, str]] = []  # at most one: where this try stopped
         skipped: set[str] = set()  # a set: the call may be tried again
         last = time.monotonic()
 
         def todo() -> Iterator[tuple[Path, str, Sequence[Checksum]]]:
             nonlocal stopped
-            for f in files:
-                free = f.state is FileState.STAGED and f.target.relpath in record  # nothing to read
-                if (
-                    not free
-                    and self.max_seconds is not None
-                    and time.monotonic() - self._started > self.max_seconds
-                ):
+            # Each try of the call starts clean: nothing a try before it found is taken for granted.
+            stopped = False
+            unready.clear()
+            for f in rest:
+                late = self.max_seconds is not None and time.monotonic() - self._started > self.max_seconds
+                if late and self._handed:
                     stopped = True
                     return
+                if f.deferred:
+                    state, note = self._state(f.target, f.path)
+                    if state not in (FileState.COMPLETE, FileState.MISSING):
+                        unready.append((f, state, note))
+                        return
+                self._handed = True
                 yield f.path, f.target.relpath, f.checksums
 
         def done(rel: str, adopted: bool) -> None:
             nonlocal last
             f = by_rel[rel]
-            f.state = FileState.STAGED
+            f.state, f.deferred = FileState.STAGED, False
             now = time.monotonic()
             if adopted:
                 how = "verified" if f.verifiable else "unverifiable"
@@ -676,21 +964,29 @@ class Ingestor:
                 skipped.add(rel)
             last = now
 
-        nasretry.retrying(
-            f"adopt {sid}/{gid}",
-            lambda: self.vault.adopt_many(
-                sid,
-                gid,
-                todo(),
-                workers=1,
-                flush_every=ADOPT_FLUSH_FILES,
-                flush_seconds=ADOPT_FLUSH_SECONDS,
-                replace_staged=True,
-                on_file=done,
-            ),
-        )
-        if skipped:
-            self._say(f"  {len(skipped)} file(s) adopted by an earlier run, unchanged")
+        if rest:
+            nasretry.retrying(
+                f"adopt {sid}/{gid}",
+                lambda: self.vault.adopt_many(
+                    sid,
+                    gid,
+                    todo(),
+                    workers=1,
+                    flush_every=ADOPT_FLUSH_FILES,
+                    flush_seconds=ADOPT_FLUSH_SECONDS,
+                    replace_staged=True,
+                    on_file=done,
+                ),
+            )
+        if known or skipped:
+            self._say(f"  {known + len(skipped)} file(s) adopted by an earlier run, unchanged")
+        if unready:
+            f, f.state, f.note = unready[0]
+            f.deferred = False  # looked at, and reported as what it is
+            why = f"{f.target.name}: {f.state.value}" + (f" ({f.note})" if f.note else "")
+            vp.status, vp.reason = VersionStatus.INCOMPLETE, f"{why}; the files before it are adopted"
+            self._say(f"  stopped at {vp.reason}; run again when it is complete")
+            return False
         if stopped:
             vp.status, vp.reason = VersionStatus.YIELDED, f"stopped after {self.max_seconds:.0f} s"
             self._say(f"  yielded after {self.max_seconds:.0f} s; run again to continue")
@@ -1226,12 +1522,16 @@ def render(report: IngestReport, out: TextIO) -> None:
     )
     out.write(header)
     for vp in report.versions:
-        done = vp.count(*DONE_STATES)
+        checked = vp.checked()
+        done = len(checked)
         waiting = vp.count(FileState.DOWNLOADING, FileState.SIZE_MISMATCH, FileState.SETTLING)
         missing = vp.count(FileState.MISSING)
-        verif = sum(f.verifiable for f in vp.files if f.state in DONE_STATES)
+        verif = sum(f.verifiable for f in checked)
         unverif = done - verif
         note = vp.reason
+        unchecked = sum(f.deferred for f in vp.files)
+        if unchecked:  # in _incoming by the listing; not "done": nothing has looked at them yet
+            note = (note + "; " if note else "") + f"{unchecked} waiting, not looked at yet"
         if vp.promoted:
             note = (note + "; " if note else "") + "promoted"
         out.write(
