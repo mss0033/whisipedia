@@ -222,16 +222,21 @@ function isShouted(t: string): boolean {
 /** Capitals as a heading of a line-per-unit text: words, not a code ("NDC 50804-180-01", "USP",
  * "N/A", a table cell "UK"). */
 function isShoutedHeading(t: string): boolean {
-  // Not a sentence in capitals ("KEEP OUT OF REACH OF CHILDREN."): a title does not end as one.
-  return isShouted(t) && !/\d/.test(t) && /\p{Lu}{4}/u.test(t) && !/[.!,;]$/.test(t);
+  if (!isShouted(t) || /\d/.test(t) || !/\p{Lu}{4}/u.test(t)) return false;
+  // Not a sentence in capitals ("KEEP OUT OF REACH OF CHILDREN.", "DO NOT USE IF SEAL IS BROKEN.
+  // ASK A DOCTOR"). A title of a few words may end in a full stop ("INDICATIONS AND USAGE.").
+  // An abbreviation is no sentence's end ("ST. JOHN'S WORT", "U.S. GOVERNMENT PRINTING OFFICE").
+  if (/[,;]$/.test(t) || /\p{Lu}{3,}[.!?]\s/u.test(t)) return false;
+  return !/[.!]$/.test(t) || t.split(/\s+/).length <= 3;
 }
 
-/** Does the line hold more than one sentence, or a clause leading into another ("Tell your doctor
- * if you are allergic. Are you pregnant?", "You should ask: is it safe?")? A full stop after a
- * whole word and before a capital; a colon after three words or more. Not an abbreviation ("St.
- * John's wort", "the U.S. dose", "A vs. B") nor a label ("FAQ: what is it?"). */
+/** Does the line hold more than one sentence ("Tell your doctor if you are allergic. Are you
+ * pregnant?")? A full stop after a whole word and before a capital or an opening "¿". Not an
+ * abbreviation ("St. John's wort", "the U.S. dose", "A vs. B") nor a number ("1. What is
+ * ibuprofen?"); a colon or a semicolon is no break (a topic's "High blood pressure: Can it be
+ * prevented?", an Act's "Power to make regulations; supplementary"). */
 function hasSentenceBreak(t: string): boolean {
-  return /\p{Ll}{3,}[.!?？]\s+\p{Lu}/u.test(t) || /\S+\s+\S+\s+\S+[:;]\s/.test(t);
+  return /\p{Ll}{3,}[.!?？]\s+[\p{Lu}¿¡]/u.test(t);
 }
 
 function renderLines(text: string, autoDir: boolean): HTMLElement {

@@ -191,7 +191,8 @@ describe('a text of one unit per line keeps them (trawl 2026-11-10, F5-1)', () =
         'KEEP OUT OF REACH OF CHILDREN.',
         'TAMPER EVIDENT: DO NOT USE IF SEAL IS BROKEN.',
         'Tell your doctor if you are allergic. Are you pregnant?',
-        'You should ask: is it safe to take with other drugs?',
+        'DO NOT USE IF SEAL IS BROKEN. ASK A DOCTOR',
+        'Tome una tableta. ¿Por qué?',
         'What is ibuprofen?',
       ].join('\n\n'),
       false,
@@ -201,7 +202,7 @@ describe('a text of one unit per line keeps them (trawl 2026-11-10, F5-1)', () =
       'WARNINGS',
       'What is ibuprofen?',
     ]);
-    expect(el.querySelectorAll('p.line')).toHaveLength(4);
+    expect(el.querySelectorAll('p.line')).toHaveLength(5);
     // The same lines opening a block of several: no heading either.
     const blocks = renderPlainText(
       'Tell your doctor. Are you pregnant?\nSecond line of the block.\n\nKEEP OUT OF REACH OF CHILDREN!\nMore.',
@@ -217,9 +218,23 @@ describe('a text of one unit per line keeps them (trawl 2026-11-10, F5-1)', () =
       'FAQ: what is it?',
       '¿Qué es la diabetes?',
       'What are vitamins A, D, and E?',
+      'High blood pressure: Can it be prevented?',
+      '1. What is ibuprofen?',
+      'Presión arterial alta: ¿se puede prevenir?',
     ];
     const heads = renderPlainText(asked.join('\n\n'), false, { layout: 'lines' });
     expect([...heads.querySelectorAll('h3')].map((h) => h.textContent)).toEqual(asked);
+    // A title of a few words in capitals may end in a full stop; an Act's title may hold a semicolon.
+    const titles = renderPlainText(
+      'INDICATIONS AND USAGE.\n\nST. JOHN’S WORT\n\nPower to make regulations; supplementary\nThe Secretary of State may by regulations make provision.',
+      false,
+      { layout: 'lines' },
+    );
+    expect([...titles.querySelectorAll('h2, h3')].map((h) => h.textContent)).toEqual([
+      'INDICATIONS AND USAGE.',
+      'ST. JOHN’S WORT',
+      'Power to make regulations; supplementary',
+    ]);
   });
 
   it('reads a long label in time that grows with its length', () => {

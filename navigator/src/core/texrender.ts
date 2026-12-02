@@ -268,11 +268,17 @@ export function looksLikeTex(body: string): boolean {
 
 /** The same question of a display body (`$$…$$`). Nobody writes a price between doubled signs, so
  * the rules against a clause's punctuation do not apply (a displayed formula often ends its
- * sentence: `$$f(c) = c.$$`); only running prose is refused, which is what stands between two
- * unrelated pairs of signs. */
+ * sentence: `$$f(c) = c.$$`); only running prose is refused, four words in a row, which is what
+ * stands between two unrelated pairs of signs. A formula written in words keeps fewer together
+ * (`$$O(n log log n)$$`, `$$Net Income = Revenue - Expenses$$`, `$$x = 5 for all n$$`). */
 function displayLooksLikeTex(body: string): boolean {
   if (/\\[A-Za-z$]|[\^_{}]/.test(body)) return true;
-  return !/[A-Za-z]{2,}[\s,;.]+[A-Za-z]{2,}/.test(body) && /[\p{L}\p{N}]/u.test(body);
+  // The opening of the body is enough, and keeps the test linear on a long run of letters.
+  if (/(?:[A-Za-z]{2,}[\s,;.]+){3}[A-Za-z]{2,}/.test(body.slice(0, 500))) return false;
+  // Not what stands between two pairs in brackets ("Cheap ($$) to pricey ($$$$)"): a formula does
+  // not open by closing a bracket, nor end by opening one. Nor bare punctuation.
+  if (/^\s*[)\]]|[([]\s*$/.test(body)) return false;
+  return /[\p{L}\p{N}]/u.test(body);
 }
 
 /** The formulas between dollar signs in one run of text: `$$…$$` (display) and `$…$`.

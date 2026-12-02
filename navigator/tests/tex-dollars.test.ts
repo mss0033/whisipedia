@@ -156,6 +156,7 @@ describe('formulas written between dollar signs (trawl 2026-11-10, F5-2)', () =>
     // A display formula with no command in it is still one.
     expect(dollarFormulas('$$x = y + 1$$').map((f) => f.tex)).toEqual(['x = y + 1']);
     expect(dollarFormulas('$$\n a + b = c \n$$')).toHaveLength(1);
+    expect(dollarFormulas('Cheap ($$) to pricey ($$$$)')).toEqual([]);
     // Nor does one that ends its sentence, opens with a bracket or names a unit stop being one.
     for (const tex of [
       'f(f(c)) = f(c) = c.',
@@ -164,6 +165,9 @@ describe('formulas written between dollar signs (trawl 2026-11-10, F5-2)', () =>
       '= 16x,',
       'n = 1, 2, 3, ...',
       '10 km = 10000 m',
+      'O(n log log n)',
+      'Net Income = Revenue - Expenses',
+      'x = 5 for all n',
     ])
       expect(dollarFormulas(['so $$', tex, '$$ and'].join('')).map((f) => f.tex)).toEqual([tex]);
   });
