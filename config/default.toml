@@ -96,6 +96,17 @@ offer_max_age = "P14D"          # upstream observations older than this prove no
 parity_interval = "PT6H"        # parity backfill wake-up; it continues every few minutes while work remains
 shutdown_grace_seconds = 10     # on SIGTERM work is cancelled, then abandoned after this (systemd: 120 s)
 
+[quality]
+# The weekly quality run (whisipedia-quality.timer) warns (alert quality:slow) when search is slower
+# than these, whatever it was last week. 0 turns a line off. OWNER'S CHOICE, NOT YET MADE (trawl
+# 2026-11-10, plan A question 3): these are the plan's recommended values, the honest line; with the
+# medians measured in November (6-11 s) the alert is open from the first run until search is faster.
+latency_warn_p50_ms = 2000   # the median search
+latency_warn_p95_ms = 8000   # the 95th percentile
+# A run with a median over this is never the baseline "slower than before" is measured against
+# (0: none). It counts only while the median line above is on, and never below that line.
+baseline_ceiling_ms = 2000
+
 [alerts]
 windows_toast = true            # critical alerts as Windows notifications (WSL; a no-op elsewhere)
 toast_min_severity = "critical" # info | warning | critical

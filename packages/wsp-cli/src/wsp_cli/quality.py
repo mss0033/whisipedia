@@ -23,8 +23,9 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import asdict
 from datetime import UTC, datetime
 from pathlib import Path
@@ -39,6 +40,12 @@ ALERT_KEY = "quality:regression"
 LATENCY_KEY = "quality:latency"
 LATENCY_FACTOR = 2.0  # a median this many times the quiet baseline's is a regression...
 LATENCY_FLOOR_MS = 2000.0  # ...when it is also over this (a 0.1 s search taking 0.3 s is no news)
+FAILED_KEY = "quality:run-failed"  # the run ended before it measured anything (the library is down?)
+SLOW_KEY = "quality:slow"  # search is slower than the absolute line ([quality] in the configuration)
+# The defaults of [quality]; config/default.toml carries the same numbers and says whose they are.
+WARN_P50_MS = 2000.0
+WARN_P95_MS = 8000.0
+BASELINE_CEILING_MS = 2000.0
 BUILD_LOCKS = (INDEX, HEAVY)  # held by the nightly index build: waited for, and a run beside them not judged
 BUILD_WAIT_S = 6 * 3600.0
 BUILD_POLL_S = 300.0
@@ -82,11 +89,17 @@ def regression(now_score: float, before: dict[str, Any] | None) -> float | None:
         return None
 
 
-def latency_baseline(directory: Path, before: str, runs: int = BASELINE_RUNS) -> float | None:
+def latency_baseline(
+    directory: Path, before: str, runs: int = BASELINE_RUNS, *, ceiling_ms: float = 0.0
+) -> float | None:
     """The best (lowest) median latency, in ms, of the last ``runs`` saved reports older than ``before``
     that ran beside none of :data:`BUILD_LOCKS` (``"contended": []``), or None. Reports from before
     2026-11-05 did not record it and are not used: the 11-01 one ran inside an index build. Ingest
-    beside a run (``ingest_busy``) does not exclude it: it is the library's normal state."""
+    beside a run (``ingest_busy``) does not exclude it: it is the library's normal state.
+
+    ``ceiling_ms`` (0: none): a report with a median over it is never the baseline. The first quiet
+    report ever saved had a median of 11.3 s (2026-11-08), so "twice the best quiet run" was 22.6 s
+    and nothing short of that was a regression."""
     quiet: list[float] = []
     for path in sorted(p for p in directory.glob("*.json") if p.name < before):
         try:
@@ -94,7 +107,7 @@ def latency_baseline(directory: Path, before: str, runs: int = BASELINE_RUNS) ->
             p50 = float(report["p50_ms"])
         except (OSError, ValueError, KeyError, TypeError):
             continue
-        if report.get("contended") == [] and p50 > 0:
+        if report.get("contended") == [] and p50 > 0 and not (ceiling_ms > 0 and p50 > ceiling_ms):
             quiet.append(p50)
     return min(quiet[-runs:]) if quiet else None
 
@@ -102,6 +115,48 @@ def latency_baseline(directory: Path, before: str, runs: int = BASELINE_RUNS) ->
 def latency_regressed(p50_ms: float, base_ms: float) -> bool:
     """Whether a median of ``p50_ms`` is a regression against the quiet baseline ``base_ms``."""
     return p50_ms > max(LATENCY_FACTOR * base_ms, LATENCY_FLOOR_MS)
+
+
+def too_slow(p50_ms: float, p95_ms: float, warn_p50_ms: float, warn_p95_ms: float) -> str | None:
+    """Why a run is over the absolute line, or None when it is within it. A line of 0 is off."""
+    reasons: list[str] = []
+    if warn_p50_ms > 0 and p50_ms > warn_p50_ms:
+        reasons.append(f"median {p50_ms / 1000:.1f} s over {warn_p50_ms / 1000:.1f} s")
+    if warn_p95_ms > 0 and p95_ms > warn_p95_ms:
+        reasons.append(f"p95 {p95_ms / 1000:.1f} s over {warn_p95_ms / 1000:.1f} s")
+    return ", ".join(reasons) or None
+
+
+def _ms(section: dict[str, Any], name: str, default: float) -> float:
+    """A [quality] number; anything unreadable or negative is the default (never "off" by a typo)."""
+    raw = section.get(name, default)
+    if isinstance(raw, bool):
+        return default
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return default
+    return value if math.isfinite(value) and value >= 0 else default
+
+
+def _run_failed(cfg: Mapping[str, Any], error: str, now: datetime, out: TextIO) -> None:
+    """Open (or bring up to date) ``quality:run-failed``: the run ended before it measured anything."""
+    from wsp_orchestrator.store import StateStore
+
+    state_db = Path(str(bootstrap.section(cfg, "orchestrator").get("state_db") or ""))
+    if not state_db.is_file():
+        out.write("alerts: no orchestrator state DB; nothing raised\n")
+        return
+    text = (
+        f"the weekly quality run could not finish: {error[:300]}. The library did not answer, or a"
+        " search outlasted every retry; search quality and latency were not measured"
+    )
+    store = StateStore(state_db, check_local=False)
+    try:
+        if not store.open_alert(FAILED_KEY, "warning", text, {"error": error[:1000]}, now):
+            store.refresh_alert(FAILED_KEY, text, {"error": error[:1000]})
+    finally:
+        store.close()
 
 
 def wait_for_build(
@@ -146,13 +201,20 @@ def cmd_quality_run(args: argparse.Namespace, out: TextIO) -> int:
         busy = held(lock_dir, BUILD_LOCKS)
         ingest_busy = bool(held(lock_dir, (INGEST,)))
     now = datetime.now(UTC)
-    report = evaluate(
-        "api",
-        api_searcher(args.api),
-        load_gold(Path(args.gold) if args.gold else DEFAULT_GOLD),
-        warmup=0,
-        deadline=started + RUN_BUDGET_S,
-    )
+    try:
+        report = evaluate(
+            "api",
+            api_searcher(args.api),
+            load_gold(Path(args.gold) if args.gold else DEFAULT_GOLD),
+            warmup=0,
+            deadline=started + RUN_BUDGET_S,
+        )
+    except Exception as exc:
+        # The library did not answer at all, or one search outlasted every retry: the slowest
+        # search there is. It used to end here with nothing saved and nothing raised.
+        if args.alerts:
+            _run_failed(cfg, f"{type(exc).__name__}: {exc}", now, out)
+        raise
     if lock_dir is not None:
         busy |= held(lock_dir, BUILD_LOCKS)
         ingest_busy = ingest_busy or bool(held(lock_dir, (INGEST,)))
@@ -183,8 +245,21 @@ def cmd_quality_run(args: argparse.Namespace, out: TextIO) -> int:
     fallen = regression(report.ndcg10, baseline(directory, name))
     if fallen is not None and fallen > 0:
         out.write(f"against the best of the last {BASELINE_RUNS} runs: nDCG@10 -{fallen:.3f}\n")
-    quiet_ms = latency_baseline(directory, name)
-    slow: bool | None = None  # None: this run says nothing about latency
+    section = dict(bootstrap.section(cfg, "quality"))
+    warn_p50 = _ms(section, "latency_warn_p50_ms", WARN_P50_MS)
+    warn_p95 = _ms(section, "latency_warn_p95_ms", WARN_P95_MS)
+    absolute = warn_p50 > 0 or warn_p95 > 0
+    # The ceiling keeps a slow run from being the baseline only while the median line is there to
+    # say "slow" in its place, and never below that line: with the lines off, or a line raised
+    # above the ceiling, it would leave nothing to compare with and nothing to say so.
+    ceiling = _ms(section, "baseline_ceiling_ms", BASELINE_CEILING_MS)
+    ceiling = max(ceiling, warn_p50) if ceiling > 0 and warn_p50 > 0 else 0.0
+    quiet_ms = latency_baseline(directory, name, ceiling_ms=ceiling)
+    slow: bool | None = None  # None: this run says nothing about latency against the earlier runs
+    # Judged against the absolute line: a run that measured something and had no index build beside
+    # it (the same rule as below, for the same reason). It needs no earlier run.
+    judged = not busy and report.p50_ms > 0
+    over = too_slow(report.p50_ms, report.p95_ms, warn_p50, warn_p95) if judged else None
     if busy:
         out.write(f"latency not judged: {', '.join(sorted(busy))} ran beside it\n")
     elif lock_dir is not None and quiet_ms is not None and report.p50_ms > 0:
@@ -193,13 +268,23 @@ def cmd_quality_run(args: argparse.Namespace, out: TextIO) -> int:
         out.write(
             f"median latency {report.p50_ms:.0f} ms{beside}; the best of the quiet runs {quiet_ms:.0f} ms\n"
         )
-    if args.alerts and (fallen is not None or slow is not None):
+    if judged and quiet_ms is None and ceiling > 0 and latency_baseline(directory, name) is not None:
+        out.write(f"no quiet run with a median under {ceiling:.0f} ms to compare with yet\n")
+    if judged and absolute:
+        out.write(f"latency against the absolute line: {over or 'within it'}\n")
+    elif not busy and absolute:
+        out.write("latency against the absolute line: not judged (the run measured nothing)\n")
+    if args.alerts:
         from wsp_orchestrator.store import StateStore
 
         state_db = Path(str(bootstrap.section(cfg, "orchestrator").get("state_db") or ""))
-        if state_db.is_file():
+        if not state_db.is_file():
+            out.write("alerts: no orchestrator state DB; nothing raised or resolved\n")
+        else:
             store = StateStore(state_db, check_local=False)
             try:
+                if report.p50_ms > 0:  # this run measured something
+                    store.resolve_alert(FAILED_KEY, now)
                 if fallen is not None and fallen > REGRESSION:
                     store.open_alert(
                         ALERT_KEY,
@@ -223,6 +308,26 @@ def cmd_quality_run(args: argparse.Namespace, out: TextIO) -> int:
                     )
                 elif slow is not None:
                     store.resolve_alert(LATENCY_KEY, now)
+                elif judged and warn_p50 > 0 and not over:
+                    # No quiet run under the ceiling to compare with, and this run is within the
+                    # absolute line: whatever "slower than before" said is over. (Over the line,
+                    # quality:slow says so and the older alert stays beside it.)
+                    store.resolve_alert(LATENCY_KEY, now)
+                if judged and absolute:
+                    if over:
+                        text = (
+                            f"search is slow: {over} (the weekly quality run, {report.queries} queries;"
+                            " the line is [quality] in the configuration)"
+                        )
+                        data = {"p50_ms": report.p50_ms, "p95_ms": report.p95_ms, "report": name}
+                        # Open already: it says what this run measured, so a move from 6 s to 30 s
+                        # is not hidden behind the text of the first week.
+                        if not store.open_alert(SLOW_KEY, "warning", text, data, now):
+                            store.refresh_alert(SLOW_KEY, text, data, data_too=True)
+                    else:
+                        store.resolve_alert(SLOW_KEY, now)
+                elif judged:  # both lines turned off: the alert has nothing left to say
+                    store.resolve_alert(SLOW_KEY, now)
             finally:
                 store.close()
     return 0
