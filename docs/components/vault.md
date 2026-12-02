@@ -70,6 +70,14 @@ reports a bad one as a finding; it is evidence and is never re-signed or "repair
   inside the paced read ends a multi-GB hash within ~0.25 s; the file stays due) and `should_pause`
   (the API touched `<state_dir>/last-interactive` within `vault.yield_to_interactive_seconds`, 300:
   work waits between files and between parity sets).
+* The scrub's memory does not follow the size of the vault: its inventory (the files of every
+  generation and what each must hash to) is in `scrub.sqlite` (`inventory`, `inventories`,
+  `known_extra`; about 400 MB a million files, local disk), one generation's manifest is in the
+  process at a time, and the due files are read a page at a time. A new process reads again only the
+  documents whose `(mtime, size)` changed. The state file is an unsigned copy: a file that does not
+  match its row is compared with the signed manifest, read again, before a finding is reported. A
+  shutdown also ends the inventory between two generations (2026-12-02: the inventory of 1,035,511
+  files was 1.5 GB of objects in the orchestrator, which sat throttled over its `MemoryHigh`).
 * `Par2Parity` runs par2 under `nice -n 19 ionice -c 3` with `-t<vault.parity_threads>` (default 2)
   and `-m<vault.parity_memory_mb>` (256), in its own process group that is killed on shutdown.
 

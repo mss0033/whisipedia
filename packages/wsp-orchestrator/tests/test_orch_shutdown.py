@@ -230,3 +230,169 @@ def test_a_daemon_killed_during_its_grace_starts_clean(
     assert (rec.state, rec.crash_count, rec.step_token) == (ReleaseState.SEALED, 0, None)
     assert "crashed:src/2026-10-01" not in again.alerter.open_keys()
     again.close()
+
+
+# --- a stop that does not finish has an end (2026-12-02) ----------------------------------------------
+# The daemon was over its MemoryHigh and throttled by the kernel: the SIGTERM handler ran 81 s late,
+# the main thread did not reach the end of shutdown() in the 39 s left, systemd sent SIGKILL at
+# TimeoutStopSec and the next start logged unclean_previous_stop.
+
+
+def test_a_stop_the_main_thread_does_not_finish_is_recorded_and_ends_the_daemon(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from wsp_orchestrator import daemon
+
+    clock = ManualClock(datetime(2026, 10, 15, tzinfo=UTC))
+    world = FakeWorld.build(tmp_path, clock, [make_spec("src")])
+    settings = make_settings(tmp_path)
+    config = {
+        "acquirer": {"cycle": "quarterly", "user_agent": "Whisipedia-test/0", "health_probe_interval": "P2W"},
+        "orchestrator": {
+            "state_db": str(settings.state_db),
+            "workdir": str(settings.workdir),
+            "poll_interval_seconds": 0.05,
+            "shutdown_grace_seconds": 0.1,
+        },
+    }
+    monkeypatch.setattr(daemon, "STOP_DEADLINE_MARGIN_SECONDS", 0.2)
+    released = threading.Event()
+    seen: dict[str, Any] = {}
+
+    def stuck(self: Orchestrator, grace_seconds: float | None = None) -> bool:
+        seen["orch"] = self
+        seen["mark_at_stop"] = self.store.get_meta("daemon:running")
+        released.wait(30)  # the main thread, not getting anywhere
+        return False
+
+    monkeypatch.setattr(Orchestrator, "shutdown", stuck)
+    exits: list[tuple[int, str | None, bool]] = []
+
+    def hard_exit(code: int) -> None:  # stands for os._exit: what the process left behind
+        orch = seen["orch"]
+        exits.append((code, orch.store.get_meta("daemon:running"), orch.stopping.is_set()))
+        released.set()
+
+    stop = threading.Event()
+    timer = threading.Timer(0.3, stop.set)
+    timer.start()
+    t0 = time.monotonic()
+    try:
+        daemon.run(
+            config,
+            wiring=world.wiring(),
+            clock=clock,
+            stop=stop,
+            install_signals=False,
+            check_local=False,
+            hard_exit=hard_exit,
+        )
+    finally:
+        timer.cancel()
+        released.set()
+    assert seen["mark_at_stop"] is not None  # the stop had not been recorded by anyone
+    assert exits == [(0, None, True)]  # left on its own, the stop written down as a clean one
+    assert time.monotonic() - t0 < 10
+
+
+def test_a_stop_that_finishes_in_time_is_not_cut_short(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from wsp_orchestrator import daemon
+
+    clock = ManualClock(datetime(2026, 10, 15, tzinfo=UTC))
+    world = FakeWorld.build(tmp_path, clock, [make_spec("src")])
+    settings = make_settings(tmp_path)
+    config = {
+        "acquirer": {"cycle": "quarterly", "user_agent": "Whisipedia-test/0", "health_probe_interval": "P2W"},
+        "orchestrator": {
+            "state_db": str(settings.state_db),
+            "workdir": str(settings.workdir),
+            "poll_interval_seconds": 0.05,
+            "shutdown_grace_seconds": 0.1,
+        },
+    }
+    monkeypatch.setattr(daemon, "STOP_DEADLINE_MARGIN_SECONDS", 0.3)
+    exits: list[int] = []
+    stop = threading.Event()
+    timer = threading.Timer(0.2, stop.set)
+    timer.start()
+    try:
+        code = daemon.run(
+            config,
+            wiring=world.wiring(),
+            clock=clock,
+            stop=stop,
+            install_signals=False,
+            check_local=False,
+            hard_exit=exits.append,
+        )
+    finally:
+        timer.cancel()
+    time.sleep(0.8)  # well past the deadline
+    assert (code, exits) == (0, [])
+    assert not [t for t in threading.enumerate() if t.name == "wsp-stop-deadline"]
+
+
+def test_the_deadline_runs_from_the_arrival_of_the_signal_not_from_its_handler(tmp_path: Path) -> None:
+    """On 2026-12-02 the Python handler ran 81 s after SIGTERM. The interpreter writes the signal's
+    number to the wakeup pipe the instant it arrives: that starts the clock, with the main thread
+    doing nothing at all (no handler has run, `stop` was never set), and the stop is recorded."""
+    from wsp_orchestrator import daemon
+
+    orch, _ = _orchestrator(tmp_path, lambda index, count: None)
+    orch.start()
+    read_fd, write_fd = os.pipe()
+    exits: list[tuple[int, str | None, bool]] = []
+    done = threading.Event()
+
+    def hard_exit(code: int) -> None:
+        exits.append((code, orch.store.get_meta("daemon:running"), orch.stopping.is_set()))
+        done.set()
+
+    def asked() -> bool:
+        try:
+            return daemon.signal_arrived(read_fd, orch)
+        finally:
+            os.close(read_fd)
+
+    thread = threading.Thread(
+        target=daemon.stop_deadline, args=(orch, asked, threading.Event(), 0.2, hard_exit), daemon=True
+    )
+    thread.start()
+    try:
+        os.write(write_fd, bytes([signal.SIGCHLD]))  # another signal wakes the loop, starts nothing
+        time.sleep(0.5)
+        assert exits == []
+        assert orch.store.get_meta("daemon:running") is not None
+        os.write(write_fd, bytes([signal.SIGTERM]))
+        assert done.wait(10)
+        assert exits == [(0, None, True)]
+        assert orch.waker.wait(0)  # and the main loop was woken for it
+    finally:
+        os.close(write_fd)
+        thread.join(5)
+        orch.close()
+
+
+def test_a_daemon_that_ends_without_a_signal_leaves_no_deadline_thread(tmp_path: Path) -> None:
+    from wsp_orchestrator import daemon
+
+    orch, _ = _orchestrator(tmp_path, lambda index, count: None)
+    read_fd, write_fd = os.pipe()
+    exits: list[int] = []
+
+    def asked() -> bool:
+        try:
+            return daemon.signal_arrived(read_fd, orch)
+        finally:
+            os.close(read_fd)
+
+    thread = threading.Thread(
+        target=daemon.stop_deadline, args=(orch, asked, threading.Event(), 0.0, exits.append), daemon=True
+    )
+    thread.start()
+    os.close(write_fd)
+    thread.join(5)
+    orch.close()
+    assert (thread.is_alive(), exits) == (False, [])

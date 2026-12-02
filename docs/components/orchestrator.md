@@ -202,7 +202,10 @@ parity backfill.
   pipelines stop between steps, wait at most `shutdown_grace_seconds` (10), exit. Job threads are
   daemon threads and `main` leaves with `os._exit` if a library left a non-daemon thread, so a job
   that ignores cancellation cannot hold the service past systemd's `TimeoutStopSec`. Unfinished jobs
-  return to the queue on next start. A second signal exits immediately.
+  return to the queue on next start. A second signal exits immediately. A stop the main thread does
+  not finish within the grace plus 20 s (stuck in a call, or the process throttled at its
+  `MemoryHigh`, 2026-12-02) is ended by a second thread: it records the stop as a clean one
+  (`Orchestrator.record_stop`) and leaves with `os._exit(0)`, well inside `TimeoutStopSec`.
 * Logs: JSON lines on stderr (`ts, level, logger, msg` + structured fields).
 * Metrics: `orchestrator.metrics_path` (Prometheus text, written atomically): `jobs`, `jobs_total`,
   `job_seconds_total`, `releases{state}`, `alerts_open`, `sources_paused`, `last_refresh_timestamp_seconds`.

@@ -22,10 +22,24 @@ repair ladder, which ignores ``UNREADABLE`` findings.
 
 Every file's MD5 is computed in the same read pass and kept with its result, so parity creation can
 bind par2's recovery data to bytes the scrub verified (:meth:`Scrubber.verified_md5`, audit #7).
+
+**Memory follows the largest generation, not the size of the vault.** The inventory (which files
+each generation holds, and what each must hash to) is kept in the state file, not in the process: a
+run holds one generation's manifest at a time while it writes it down (about 0.7 KB a file of it;
+the largest generation has 49,000 files today), afterwards one page of due files, and one
+generation's entries again while files of it that do not match are confirmed. Until 2026-12-02 every
+file of the vault was an object in the daemon for its whole life (an ``_Item`` with its key,
+``Path`` and manifest entry, a set of known names, and per run a dict of the whole state file and a
+sorted list): about 1.4 KB a file, 1.5 GB at 1,035,511 files. The orchestrator sat over its
+``MemoryHigh`` with its swap full, the kernel throttled every thread of it, and a SIGTERM was
+answered 81 s late and ended in SIGKILL. What is written down is a copy: a file that does not match
+it is compared with the signed manifest, read again, before anything is reported
+(:meth:`Scrubber._confirm`).
 """
 
 from __future__ import annotations
 
+import json
 import os
 import sqlite3
 import time
@@ -42,7 +56,7 @@ from wsp_vault.attest import FORMATS as ATTESTATION_DOCS
 from wsp_vault.attest import SIG_SUFFIX, read_attestation
 from wsp_vault.canary import MountCanary, MountUnavailableError
 from wsp_vault.cancel import Interrupted, never
-from wsp_vault.manifest import DEGRADED_NAME, MANIFEST_NAME, SIGNATURE_NAME, ManifestEntry
+from wsp_vault.manifest import DEGRADED_NAME, MANIFEST_NAME, SIGNATURE_NAME, ManifestEntry, ManifestError
 from wsp_vault.paritymeta import SIDECAR_PATH, SIDECAR_SIG_PATH, is_parity_path, read_sidecar
 from wsp_vault.ratelimit import RateLimiter
 from wsp_vault.vault import FileVault, SignatureError
@@ -79,7 +93,42 @@ _SCHEMA = (
         dir_mtime INTEGER
     )
     """,
+    # The inventory, written down (see the module text). ``inventories``: one row for a generation
+    # whose signed documents were read, with their stamp and what was found wrong with them.
+    # ``inventory``: one row for a file of it, key ``<source>/<generation>/<path>``, with its manifest
+    # (or parity sidecar) entry as JSON without the path. No column for the generation: neither id
+    # holds a "/", so the files of ``s/g`` are exactly the keys from ``s/g/`` up to ``s/g0``.
+    # ``known_extra``: the names a generation may hold besides those files (its signed documents).
+    """
+    CREATE TABLE IF NOT EXISTS inventories (
+        gen TEXT PRIMARY KEY,
+        stamp TEXT NOT NULL,
+        findings TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS inventory (
+        key TEXT PRIMARY KEY,
+        entry TEXT NOT NULL
+    ) WITHOUT ROWID
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS known_extra (
+        gen TEXT NOT NULL,
+        path TEXT NOT NULL,
+        PRIMARY KEY (gen, path)
+    ) WITHOUT ROWID
+    """,
 )
+# Per run (the connection is the run's own). ``seen``: the generations whose files this run may
+# check, with the bounds of their keys. ``due``: the files to check, in the order to check them.
+_RUN_SCHEMA = (
+    "PRAGMA temp_store = FILE",  # a million due files belong on disk, not in the daemon
+    "CREATE TEMP TABLE seen (gen TEXT PRIMARY KEY, lo TEXT NOT NULL, hi TEXT NOT NULL) WITHOUT ROWID",
+    "CREATE TEMP TABLE due (ok INTEGER, at TEXT, key TEXT, PRIMARY KEY (ok, at, key)) WITHOUT ROWID",
+)
+_DUE_PAGE = 256  # due files read from the state file at a time
+_SORTABLE = "%Y-%m-%dT%H:%M:%S.%f"  # of a UTC time: text order is time order
 _FILE_COLUMNS = {"md5": "TEXT", "status": "TEXT"}  # added in place to older state files
 
 
@@ -136,10 +185,40 @@ class _Item:
 
 @dataclass(frozen=True, slots=True)
 class _Inventory:
+    """One generation, read from the vault. ``complete``: its documents were read and their
+    signatures hold, so ``items`` and ``known`` say what it holds (False: only ``findings`` count)."""
+
     stamp: str
     items: tuple[_Item, ...]
     known: frozenset[str]
     findings: tuple[ScrubFinding, ...]
+    complete: bool = False
+
+
+def _bounds(gen: str) -> tuple[str, str]:
+    """The keys of the files of generation ``gen`` (``<source>/<generation>``): from, up to."""
+    return gen + "/", gen + "0"  # "0" is the character after "/"
+
+
+def _entry_json(entry: ManifestEntry) -> str:
+    obj = entry.to_json()
+    del obj["path"]  # it is the end of the row's key
+    return json.dumps(obj, separators=(",", ":"))
+
+
+def _finding_json(f: ScrubFinding) -> list[object]:
+    return [f.source_id, f.generation_id, f.relpath, str(f.status), f.detail]
+
+
+def _finding_from(row: Sequence[object]) -> ScrubFinding:
+    source_id, generation_id, relpath, status, detail = row
+    return ScrubFinding(
+        str(source_id),
+        str(generation_id),
+        None if relpath is None else str(relpath),
+        VerdictStatus(str(status)),
+        str(detail),
+    )
 
 
 class _Abort(Exception):  # noqa: N818 - control flow inside run()
@@ -189,7 +268,9 @@ class Scrubber:
         )
         self._retry = retry
         self._canary = canary or MountCanary(vault.root)
-        self._inventories: dict[str, _Inventory] = {}
+        # The signed entries of the one generation whose files are being confirmed (_confirm).
+        # (generation, entries or None if its documents do not read or verify, they could not be read)
+        self._signed: tuple[str, dict[str, ManifestEntry] | None, bool] | None = None
 
     # --- state -------------------------------------------------------------------------------------
 
@@ -244,60 +325,69 @@ class Scrubber:
             return self._aborted(f"cannot read the vault's keys: {exc}")
         now = self._clock()
         findings: list[ScrubFinding] = []
-        items: list[_Item] = []
         checked = hashed = 0
         complete = True
-        with closing(self._connect()) as db:
-            try:
-                inventory_failed = self._inventory_all(db, now, items, findings)
-            except _Abort as exc:
-                return self._aborted(str(exc))
-            state = {
-                key: (datetime.fromisoformat(at), bool(ok))
-                for key, at, ok in db.execute("SELECT key, verified_at, ok FROM files")
-            }
-            if not inventory_failed:  # never forget history because a generation could not be read
-                stale = set(state) - {i.key for i in items}
-                db.executemany("DELETE FROM files WHERE key = ?", [(k,) for k in stale])
-                db.commit()
-            for item in self._due(items, state, now):
-                over_budget = (max_files is not None and checked >= max_files) or (
-                    max_bytes is not None and hashed >= max_bytes
-                )
-                if over_budget or self._should_stop() or self._should_pause():
-                    complete = False
-                    break
+        try:
+            with closing(self._connect()) as db:
+                for statement in _RUN_SCHEMA:
+                    db.execute(statement)
                 try:
-                    finding, nbytes, md5 = self._check(
-                        item.source_id, item.generation_id, item.path, item.entry
-                    )
-                except Interrupted:  # shutdown or busy: the file stays due, nothing is recorded for it
+                    inventory_failed, stopped = self._inventory_all(db, now, findings)
+                except _Abort as exc:
+                    return self._aborted(str(exc))
+                if stopped:  # shutdown in the middle of the inventory: nothing is due, nothing forgotten
                     complete = False
-                    break
-                if finding is not None and finding.unreadable:
+                else:
+                    if not inventory_failed:  # never forget history because a generation could not be read
+                        self._forget_gone(db)
+                    self._queue_due(db, now)
+                for item in self._due(db):
+                    over_budget = (max_files is not None and checked >= max_files) or (
+                        max_bytes is not None and hashed >= max_bytes
+                    )
+                    if over_budget or self._should_stop() or self._should_pause():
+                        complete = False
+                        break
+                    if item is None:  # what is written down of it cannot be read: next run, from the vault
+                        complete = False
+                        continue
                     try:
-                        self._canary()
-                    except MountUnavailableError as exc:  # the share went away: not this file's fault
-                        report = ScrubReport(checked, hashed, tuple(findings), False, f"mid-run: {exc}")
-                        self._log_report(report)
-                        return report
-                checked += 1
-                hashed += nbytes
-                db.execute(
-                    "INSERT OR REPLACE INTO files (key, verified_at, ok, detail, md5, status) "
-                    "VALUES (?, ?, ?, ?, ?, ?)",
-                    (
-                        item.key,
-                        _iso(self._clock()),
-                        finding is None,
-                        finding.detail if finding else "",
-                        md5,
-                        str(finding.status) if finding else str(VerdictStatus.OK),
-                    ),
-                )
-                db.commit()
-                if finding is not None:
-                    findings.append(finding)
+                        result = self._check(item.source_id, item.generation_id, item.path, item.entry)
+                        if result[0] is not None and not result[0].unreadable:
+                            result = self._confirm(db, item, result)
+                    except Interrupted:  # shutdown or busy: the file stays due, nothing is recorded for it
+                        complete = False
+                        break
+                    if result is None:
+                        complete = False
+                        continue
+                    finding, nbytes, md5 = result
+                    if finding is not None and finding.unreadable:
+                        try:
+                            self._canary()
+                        except MountUnavailableError as exc:  # the share went away: not this file's fault
+                            report = ScrubReport(checked, hashed, tuple(findings), False, f"mid-run: {exc}")
+                            self._log_report(report)
+                            return report
+                    checked += 1
+                    hashed += nbytes
+                    db.execute(
+                        "INSERT OR REPLACE INTO files (key, verified_at, ok, detail, md5, status) "
+                        "VALUES (?, ?, ?, ?, ?, ?)",
+                        (
+                            item.key,
+                            _iso(self._clock()),
+                            finding is None,
+                            finding.detail if finding else "",
+                            md5,
+                            str(finding.status) if finding else str(VerdictStatus.OK),
+                        ),
+                    )
+                    db.commit()
+                    if finding is not None:
+                        findings.append(finding)
+        finally:
+            self._signed = None  # one generation's manifest, held only while its files are confirmed
         report = ScrubReport(checked, hashed, tuple(findings), complete)
         self._log_report(report)
         return report
@@ -330,9 +420,12 @@ class Scrubber:
     # --- inventory -----------------------------------------------------------------------------------
 
     def _inventory_all(
-        self, db: sqlite3.Connection, now: datetime, items: list[_Item], findings: list[ScrubFinding]
-    ) -> bool:
-        """Fill ``items`` and ``findings``; True if some generation could not be read."""
+        self, db: sqlite3.Connection, now: datetime, findings: list[ScrubFinding]
+    ) -> tuple[bool, bool]:
+        """Bring what the state file says of every sealed generation up to date, name in ``seen``
+        the generations whose files this run may check, and fill ``findings``. Returns (some
+        generation could not be read, the daemon is stopping and the inventory was left unfinished).
+        """
         failed = False
         try:
             sources = self._vault.sources()
@@ -351,11 +444,16 @@ class Scrubber:
                 self._recheck_canary()
                 continue
             for gen in gens:
-                inv = self._scheduled_inventory(db, now, source_id, gen.generation_id)
-                failed = failed or any(f.unreadable and f.relpath is None for f in inv.findings)
-                items.extend(inv.items)
-                findings.extend(inv.findings)
-        return failed
+                # Asked before every generation: after a start every manifest of the vault is read
+                # and checked again, which is minutes over SMB, and a shutdown must not wait for it.
+                if self._should_stop():
+                    db.commit()
+                    return failed, True
+                found = self._scheduled_inventory(db, now, source_id, gen.generation_id)
+                failed = failed or any(f.unreadable and f.relpath is None for f in found)
+                findings.extend(found)
+        db.commit()
+        return failed, False
 
     def _recheck_canary(self) -> None:
         try:
@@ -365,25 +463,26 @@ class Scrubber:
 
     def _scheduled_inventory(
         self, db: sqlite3.Connection, now: datetime, source_id: str, generation_id: str
-    ) -> _Inventory:
+    ) -> tuple[ScrubFinding, ...]:
+        """One generation: its findings. Its files are checked in this run when it ends up in ``seen``:
+        its documents were read now, or were read before and have not changed since."""
         key = f"{source_id}/{generation_id}"
         lib = self._vault.library_path(source_id, generation_id)
         try:
             stamp, dir_mtime = self._stamp(lib)
         except OSError as exc:
             self._recheck_canary()
-            return _Inventory("", (), frozenset(), (self._unreadable(source_id, generation_id, exc),))
+            return (self._unreadable(source_id, generation_id, exc),)
         row = db.execute(
             "SELECT stamp, verified_at, ok, walked_at, dir_mtime FROM generations WHERE key = ?", (key,)
         ).fetchone()
-        cached = self._inventories.get(key)
+        cached = self._written_down(db, key, stamp)
         verify = (
             row is None
             or row[0] != stamp
             or not row[2]
             or now - datetime.fromisoformat(str(row[1])) >= self._cycle
             or cached is None
-            or cached.stamp != stamp
         )
         walk = (
             row is None
@@ -392,16 +491,26 @@ class Scrubber:
             or now - datetime.fromisoformat(str(row[3])) >= self._walk_cycle
         )
         if verify:
-            inv = self._inventory_one(source_id, generation_id, verify=True, walk=walk, stamp=stamp)
+            inv = self._inventory_one(source_id, generation_id, verify=True, walk=False, stamp=stamp)
+            if inv.complete:
+                self._write_down(db, key, inv)
+            elif not any(f.unreadable for f in inv.findings):
+                self._drop(db, key)  # a signature does not hold: nothing written down of it stands
+            seen, found = inv.complete, inv.findings
+            del inv  # the generation's manifest: not held while the next one is read
         else:
             assert cached is not None
-            inv = cached if not walk else self._with_walk(source_id, generation_id, cached)
-        unreadable = any(f.unreadable for f in inv.findings)
+            seen, found = True, cached
+        if seen:
+            db.execute("INSERT OR REPLACE INTO temp.seen VALUES (?, ?, ?)", (key, *_bounds(key)))
+            if walk:
+                found = self._walked(db, source_id, generation_id, found)
+        unreadable = any(f.unreadable for f in found)
         if unreadable:
             self._recheck_canary()
-            return inv  # nothing recorded: the next run tries again
-        structural_ok = not any(f.relpath is None or f.detail != "unexpected file" for f in inv.findings)
-        clean_walk = not any(f.detail == "unexpected file" for f in inv.findings)
+            return found  # nothing recorded: the next run tries again
+        structural_ok = not any(f.relpath is None or f.detail != "unexpected file" for f in found)
+        clean_walk = not any(f.detail == "unexpected file" for f in found)
         verified_at = _iso(now) if verify else str(row[1]) if row is not None else _iso(now)
         walked_at = _iso(now) if walk and clean_walk else (row[3] if row is not None else None)
         db.execute(
@@ -409,7 +518,153 @@ class Scrubber:
             (key, stamp, verified_at, structural_ok, walked_at, dir_mtime if clean_walk else None),
         )
         db.commit()
-        return inv
+        return found
+
+    # --- the inventory in the state file -------------------------------------------------------------
+
+    @staticmethod
+    def _written_down(db: sqlite3.Connection, gen: str, stamp: str) -> tuple[ScrubFinding, ...] | None:
+        """The findings kept with the inventory of ``gen`` if it was written down from documents with
+        this ``stamp``; None if there is none, it is of other documents, or it cannot be read."""
+        row = db.execute("SELECT stamp, findings FROM inventories WHERE gen = ?", (gen,)).fetchone()
+        if row is None or not stamp or row[0] != stamp:
+            return None
+        try:
+            return tuple(_finding_from(f) for f in json.loads(str(row[1])))
+        except (ValueError, TypeError):
+            return None
+
+    @staticmethod
+    def _write_down(db: sqlite3.Connection, gen: str, inv: _Inventory) -> None:
+        """Replace what the state file says ``gen`` holds, in one transaction."""
+        lo, hi = _bounds(gen)
+        db.execute("DELETE FROM inventory WHERE key >= ? AND key < ?", (lo, hi))
+        db.executemany(
+            "INSERT OR REPLACE INTO inventory (key, entry) VALUES (?, ?)",
+            ((i.key, _entry_json(i.entry)) for i in inv.items),
+        )
+        db.execute("DELETE FROM known_extra WHERE gen = ?", (gen,))
+        files = {i.entry.path for i in inv.items}
+        db.executemany(
+            "INSERT OR REPLACE INTO known_extra (gen, path) VALUES (?, ?)",
+            ((gen, name) for name in inv.known if name not in files),
+        )
+        db.execute(
+            "INSERT OR REPLACE INTO inventories (gen, stamp, findings) VALUES (?, ?, ?)",
+            (gen, inv.stamp, json.dumps([_finding_json(f) for f in inv.findings])),
+        )
+        db.commit()
+
+    @staticmethod
+    def _drop(db: sqlite3.Connection, gen: str) -> None:
+        lo, hi = _bounds(gen)
+        db.execute("DELETE FROM inventory WHERE key >= ? AND key < ?", (lo, hi))
+        db.execute("DELETE FROM known_extra WHERE gen = ?", (gen,))
+        db.execute("DELETE FROM inventories WHERE gen = ?", (gen,))
+        db.commit()
+
+    @staticmethod
+    def _distrust(db: sqlite3.Connection, gen: str) -> None:
+        """What is written down of ``gen`` is not what its documents say: the next run reads them
+        again. The row stays, so a generation that leaves the vault is still forgotten."""
+        db.execute("UPDATE inventories SET stamp = '' WHERE gen = ?", (gen,))
+        db.commit()
+
+    @staticmethod
+    def _forget_gone(db: sqlite3.Connection) -> None:
+        """Forget the generations this run did not see (pruned, or a signature no longer holds), then
+        the history of every file that is in no inventory. Only after an inventory that read
+        everything: a generation that could not be read is not a generation that is gone."""
+        gone = [
+            str(gen)
+            for (gen,) in db.execute(
+                "SELECT gen FROM inventories WHERE gen NOT IN (SELECT gen FROM temp.seen)"
+            )
+        ]
+        for gen in gone:
+            Scrubber._drop(db, gen)
+        db.execute("DELETE FROM files WHERE NOT EXISTS (SELECT 1 FROM inventory i WHERE i.key = files.key)")
+        db.commit()
+
+    def _queue_due(self, db: sqlite3.Connection, now: datetime) -> None:
+        """Fill ``due``: the files of the generations seen that were never checked, failed their last
+        check, or were checked a cycle ago or longer; failed and never checked first, then oldest
+        first. Read and written a row at a time: the list is on disk, never in the process."""
+        rows = db.execute(
+            "SELECT i.key, f.verified_at, f.ok FROM temp.seen s "
+            "CROSS JOIN inventory i ON i.key >= s.lo AND i.key < s.hi "
+            "LEFT JOIN files f ON f.key = i.key"
+        )
+
+        def due() -> Iterator[tuple[int, str, str]]:
+            for key, at, ok in rows:
+                if at is None:
+                    yield 0, "", str(key)
+                    continue
+                when = datetime.fromisoformat(str(at))
+                if not ok or now - when >= self._cycle:
+                    yield int(bool(ok)), when.astimezone(UTC).strftime(_SORTABLE), str(key)
+
+        db.executemany("INSERT OR IGNORE INTO temp.due (ok, at, key) VALUES (?, ?, ?)", due())
+        db.commit()
+
+    def _due(self, db: sqlite3.Connection) -> Iterator[_Item | None]:
+        """The due files in order, a page at a time (None: a file whose row cannot be read; what is
+        written down of its generation is then read from the vault again by the next run)."""
+        last: tuple[int, str, str] = (-1, "", "")
+        while True:
+            page = db.execute(
+                "SELECT d.ok, d.at, d.key, i.entry FROM temp.due d JOIN inventory i ON i.key = d.key "
+                "WHERE (d.ok, d.at, d.key) > (?, ?, ?) ORDER BY d.ok, d.at, d.key LIMIT ?",
+                (*last, _DUE_PAGE),
+            ).fetchall()
+            if not page:
+                return
+            for ok, at, key, entry in page:
+                last = (int(ok), str(at), str(key))
+                item = self._item(str(key), str(entry))
+                if item is None:
+                    self._distrust(db, "/".join(str(key).split("/", 2)[:2]))
+                yield item
+
+    def _item(self, key: str, entry: str) -> _Item | None:
+        try:
+            source_id, generation_id, path = key.split("/", 2)
+            obj = json.loads(entry)
+            obj["path"] = path
+            parsed = ManifestEntry.from_json(obj)
+        except (ValueError, TypeError, KeyError, ManifestError):
+            return None
+        lib = self._vault.library_path(source_id, generation_id)
+        return _Item(key, source_id, generation_id, lib / path, parsed)
+
+    def _confirm(
+        self, db: sqlite3.Connection, item: _Item, result: tuple[ScrubFinding | None, int, str | None]
+    ) -> tuple[ScrubFinding | None, int, str | None] | None:
+        """A file does not match the entry written down for it. Before that is reported (and repaired),
+        the entry is compared with the signed manifest, read and checked again now: the state file is a
+        copy on a local disk and nobody signs it. The same entry: the finding stands. Another entry:
+        the file is checked against the signed one, and the copy is read again by the next run. No
+        entry for it, or documents that cannot be read now: None, nothing is said of the file in this
+        run. Documents whose signature no longer holds: there is nothing better to compare with than
+        the entry written down when it did hold, so the finding stands (as it did when that entry was
+        an object in the process), and the next inventory reads the documents and reports them."""
+        gen = f"{item.source_id}/{item.generation_id}"
+        if self._signed is None or self._signed[0] != gen:
+            inv = self._inventory_one(item.source_id, item.generation_id, verify=True, walk=False)
+            entries = {i.key: i.entry for i in inv.items} if inv.complete else None
+            self._signed = (gen, entries, any(f.unreadable for f in inv.findings))
+        _, entries, unreadable = self._signed
+        if entries is None:
+            self._distrust(db, gen)
+            return None if unreadable else result
+        signed = entries.get(item.key)
+        if signed == item.entry:
+            return result
+        self._distrust(db, gen)
+        if signed is None:
+            return None
+        return self._check(item.source_id, item.generation_id, item.path, signed)
 
     @staticmethod
     def _stamp(lib: Path) -> tuple[str, int]:
@@ -437,19 +692,16 @@ class Scrubber:
     def _inventory_one(
         self, source_id: str, generation_id: str, *, verify: bool, walk: bool, stamp: str = ""
     ) -> _Inventory:
-        key = f"{source_id}/{generation_id}"
         lib = self._vault.library_path(source_id, generation_id)
         try:
             manifest = self._vault.manifest(source_id, generation_id, fresh=verify)
         except SignatureError as exc:
-            inv = _Inventory(
+            return _Inventory(
                 stamp,
                 (),
                 frozenset(),
                 (ScrubFinding(source_id, generation_id, None, VerdictStatus.MISMATCH, str(exc)),),
             )
-            self._inventories.pop(key, None)
-            return inv
         except OSError as exc:
             return _Inventory(stamp, (), frozenset(), (self._unreadable(source_id, generation_id, exc),))
         known = {e.path for e in manifest.entries} | {MANIFEST_NAME, SIGNATURE_NAME, DEGRADED_NAME}
@@ -482,42 +734,51 @@ class Scrubber:
             _Item(f"{source_id}/{generation_id}/{e.path}", source_id, generation_id, lib / e.path, e)
             for e in entries
         )
-        inv = _Inventory(stamp, items, frozenset(known), tuple(findings))
-        if not any(f.unreadable for f in findings):
-            self._inventories[key] = inv
-        return self._with_walk(source_id, generation_id, inv) if walk else inv
+        inv = _Inventory(stamp, items, frozenset(known), tuple(findings), complete=True)
+        if not walk:
+            return inv
+        return _Inventory(
+            stamp,
+            items,
+            inv.known,
+            self._walk_findings(source_id, generation_id, inv.known, inv.findings),
+            True,
+        )
 
-    def _with_walk(self, source_id: str, generation_id: str, inv: _Inventory) -> _Inventory:
+    def _walked(
+        self, db: sqlite3.Connection, source_id: str, generation_id: str, found: tuple[ScrubFinding, ...]
+    ) -> tuple[ScrubFinding, ...]:
+        """``found`` after a walk of the generation's directory against the names written down for it
+        (one generation's names are in the process for as long as its walk takes)."""
+        gen = f"{source_id}/{generation_id}"
+        lo, hi = _bounds(gen)
+        known = {
+            str(key)[len(lo) :]
+            for (key,) in db.execute("SELECT key FROM inventory WHERE key >= ? AND key < ?", (lo, hi))
+        }
+        known.update(str(p) for (p,) in db.execute("SELECT path FROM known_extra WHERE gen = ?", (gen,)))
+        return self._walk_findings(source_id, generation_id, known, found)
+
+    def _walk_findings(
+        self,
+        source_id: str,
+        generation_id: str,
+        known: frozenset[str] | set[str],
+        found: tuple[ScrubFinding, ...],
+    ) -> tuple[ScrubFinding, ...]:
         lib = self._vault.library_path(source_id, generation_id)
         try:
             on_disk = sorted(_walk(lib))
         except OSError as exc:
-            return _Inventory(
-                inv.stamp,
-                inv.items,
-                inv.known,
-                (*inv.findings, self._unreadable(source_id, generation_id, exc)),
-            )
-        known = inv.known
+            return (*found, self._unreadable(source_id, generation_id, exc))
         parity_covered = "parity" in known
         stray = [
             ScrubFinding(source_id, generation_id, rel, VerdictStatus.MISMATCH, "unexpected file")
             for rel in on_disk
             if rel not in known and not (parity_covered and is_parity_path(rel))
         ]
-        base = tuple(f for f in inv.findings if f.detail != "unexpected file")
-        return _Inventory(inv.stamp, inv.items, inv.known, (*base, *stray))
-
-    def _due(
-        self, items: list[_Item], state: dict[str, tuple[datetime, bool]], now: datetime
-    ) -> Iterator[_Item]:
-        never_checked = datetime.min.replace(tzinfo=UTC)
-
-        def last(i: _Item) -> tuple[datetime, bool]:
-            return state.get(i.key, (never_checked, False))
-
-        due = [i for i in items if not last(i)[1] or now - last(i)[0] >= self._cycle]
-        yield from sorted(due, key=lambda i: (last(i)[1], last(i)[0], i.key))
+        base = tuple(f for f in found if f.detail != "unexpected file")
+        return (*base, *stray)
 
     # --- one file --------------------------------------------------------------------------------------
 

@@ -515,6 +515,18 @@ class Orchestrator:
             except Exception:
                 log.exception("shutdown hook failed")
 
+    def record_stop(self) -> None:
+        """Write down that the daemon is being stopped: the steps running now are stopped on purpose
+        and the stop is a clean one, whatever becomes of the process after this. Also called by the
+        daemon's stop deadline, from another thread, when the main thread does not get here."""
+        self._cancel_work()  # flags only: never behind a wait for the state DB
+        try:
+            self.pipeline.note_abandoned_steps()
+            if self._daemon_lock is not None:
+                self.store.delete_meta(_RUNNING_MARK)
+        except Exception:  # the next start then counts as before
+            log.exception("could not record the shutdown request")
+
     def shutdown(self, grace_seconds: float | None = None) -> bool:
         """Stop claiming, cancel running work, wait up to the grace period. True if all finished.
 
@@ -523,17 +535,11 @@ class Orchestrator:
         the next start, so the process always exits promptly.
         """
         self.stopping.set()
-        self._cancel_work()  # flags only: never behind a wait for the state DB
         grace = self.settings.shutdown_grace_seconds if grace_seconds is None else grace_seconds
         deadline = time.monotonic() + grace  # the record below is part of the grace, not before it
         # Recorded now, while there is still time: on 2026-11-10 the VM was gone 5 s after SIGTERM,
         # inside the grace, so the next start saw an unclean stop and a crash for each running step.
-        try:
-            self.pipeline.note_abandoned_steps()
-            if self._daemon_lock is not None:
-                self.store.delete_meta(_RUNNING_MARK)
-        except Exception:  # the next start then counts as before
-            log.exception("could not record the shutdown request")
+        self.record_stop()
         while self.running_jobs() and time.monotonic() < deadline:
             time.sleep(0.05)
         finished = not self.running_jobs()
