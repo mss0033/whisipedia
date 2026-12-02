@@ -35,6 +35,17 @@ inside that web. Code lives in [`navigator/`](../../navigator/).
   table wins. After that, `wsp:` links and relative ZIM-style links resolve
   locally, and anything else becomes a period broken link to `wsp://offline`.
   Plain-text sources (RFCs, Gutenberg) get autolinked RFC references.
+- **Reading layouts.** A document may say how its text's lines read (`text_layout`, a registry
+  key): `verse` keeps every line and stanza, never makes a heading, and runs the way its script
+  does; `lines` gives a drug label, a health topic or an Act a paragraph per line, with the few
+  headings the lines themselves show. Fenced code in a text stays code. A page of a source that
+  writes TeX between dollar signs (`math: dollars`) has those formulas drawn as MathML with the
+  page's own macros (`core/texrender.ts`, loaded on demand); anywhere else, and for anything that
+  does not read as TeX, a dollar sign is left alone. A long page gets a folded contents box (a
+  navigation landmark with a link past itself) built from its headings; an article's infobox sits
+  after the lead and floats beside the text on a wide screen; a place inside a folded section
+  opens it; what the page's own site hides stays hidden where a class or Wikipedia's own shape
+  says so (empty elements, a bracketed machine-readable date), never by a removed style.
 - **Search (WhizBang!).** Search-as-you-type is debounced 50 ms and stale
   requests are aborted. The results page shows ten blue links, highlighted
   snippets, a green address line, source and license badges, an "as of" date,

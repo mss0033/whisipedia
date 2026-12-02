@@ -1326,6 +1326,50 @@
     margin-inline: 16px 0;
   }
 }
+/* A long page's contents box (core/links.ts addContents): a folded list before the first heading. */
+.doc-body nav[data-wsp-role="contents"] {
+  display: flow-root; /* beside a floated infobox, never under it */
+  border: 1px solid var(--rule);
+  margin: 8px 0;
+  padding: 2px 8px;
+  font-size: 0.9em;
+  max-width: 30rem;
+}
+.doc-body nav[data-wsp-role="contents"] summary {
+  cursor: pointer;
+  font-weight: bold;
+}
+.doc-body nav[data-wsp-role="contents"] ol {
+  margin: 4px 0;
+  padding-inline-start: 1.75em;
+}
+.doc-body nav[data-wsp-role="contents"] p {
+  margin: 4px 0;
+}
+/* An article's infobox: after the lead on a narrow screen, beside the text on a wide one. The
+   wrapper floats; the table inside keeps its own scroll box. */
+.doc-body [data-wsp-role="infobox"] {
+  margin: 8px 0;
+  max-width: 100%;
+}
+.doc-body [data-wsp-role="infobox"] table {
+  margin: 0;
+  font-size: 0.9em;
+}
+@media (min-width: 900px) {
+  .doc-body [data-wsp-role="infobox"] {
+    float: inline-end;
+    clear: inline-end;
+    max-width: 22rem;
+    margin-block: 0 8px;
+    margin-inline: 16px 0;
+  }
+}
+@media print {
+  .doc-body nav[data-wsp-role="contents"] {
+    display: none;
+  }
+}
 .doc-body small[data-wsp-role^="thread-"] {
   display: inline-block;
   margin: 0 0.6em 0.4em 0;

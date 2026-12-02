@@ -21,7 +21,7 @@ import {
 } from './core/address.ts';
 import { h } from './core/dom.ts';
 import { GlobalHistory, Hotlist, SessionStack, type StackEntry } from './core/history.ts';
-import { anchorName, findAnchor } from './core/links.ts';
+import { anchorName, findAnchor, revealAnchor } from './core/links.ts';
 import { PLACES } from './core/places.ts';
 import { type Route, resolveRoute } from './core/router.ts';
 import { SafeStorage } from './core/storage.ts';
@@ -442,8 +442,10 @@ export class App implements AppServices {
       this.main.scrollTop = extra.scrollY;
     } else {
       section = result.scrollTo ? document.getElementById(result.scrollTo) : null;
-      if (section) section.scrollIntoView?.();
-      else this.main.scrollTop = 0;
+      if (section) {
+        revealAnchor(section); // an address's `#place` inside a folded section opens it
+        section.scrollIntoView?.();
+      } else this.main.scrollTop = 0;
     }
     if (extra.focus !== false) {
       // At a section, focus goes there too: the next Tab and a screen reader start from it, not
@@ -1102,6 +1104,7 @@ export class App implements AppServices {
         findAnchor(this.main, anchorName(a.dataset.anchor)) ??
         document.getElementById(a.dataset.anchor);
       if (el) {
+        revealAnchor(el); // a place inside a folded section: the section opens
         el.scrollIntoView?.();
         if (!el.hasAttribute('tabindex')) el.setAttribute('tabindex', '-1');
         el.focus({ preventScroll: true });

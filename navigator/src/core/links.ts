@@ -325,7 +325,10 @@ export const ROLE_ATTR = 'data-wsp-role';
  * `data-wsp-role="media"` must never be taken for a player the sanitiser checked; 2026-11 review X3).
  */
 export const MEDIA_ROLE = 'media';
-const OWN_ROLES = new Set([MEDIA_ROLE]);
+/** The contents box built from a long page's headings, and the box an article's infobox sits in. */
+export const CONTENTS_ROLE = 'contents';
+export const INFOBOX_ROLE = 'infobox';
+const OWN_ROLES = new Set([MEDIA_ROLE, CONTENTS_ROLE, INFOBOX_ROLE]);
 const TAG_ATTRS: Record<string, Set<string>> = {
   a: new Set(['href']),
   img: new Set(['src', 'alt', 'width', 'height']),
@@ -538,9 +541,163 @@ function fallbackImageOf(el: Element): Element | null {
   return img && el.compareDocumentPosition(img) & Node.DOCUMENT_POSITION_FOLLOWING ? img : null;
 }
 
-/** Notes a wiki's own stylesheet hides, which show once it is gone: Wikipedia's citation maintenance
- * messages ("{{cite journal}}: CS1 maint: unflagged free DOI", 2026-10-19 audit). */
-const HIDDEN_CLASSES = ['cs1-maint', 'cs1-hidden-error', 'hiddenStructure'];
+/**
+ * Classes whose elements the page's own site hides. The API strips every `style` attribute and the
+ * sanitiser every class, so what upstream hid would otherwise show: Wikipedia's citation
+ * maintenance messages ("{{cite journal}}: CS1 maint: unflagged free DOI", 2026-10-19 audit), its
+ * empty elements. By class only, never by a removed style: a block a page hides to reveal by script
+ * (a collapsed table, a tab) is content. `noprint` is not here: it is hidden on paper, not on
+ * screen. Nor `nomobile`: Wikipedia's sidebars carry it, and those are kept, folded
+ * (`isNavigationBlock`).
+ */
+const HIDDEN_CLASSES = [
+  'cs1-maint',
+  'cs1-hidden-error',
+  'hiddenStructure',
+  'mw-empty-elt', // hidden by the page's own `mw-hide-empty-elt`
+];
+/** Microformat classes of a date. Never hidden by the class alone: hCalendar pages show the date in
+ * the very element (`<abbr class="dtstart" title="2007-10-05">October 5</abbr>`). */
+const MICROFORMAT_CLASSES = ['bday', 'dday', 'dtstart', 'dtend'];
+const MACHINE_DATE = /^\d{4}(?:-\d{2}){0,2}(?:[T ][\d:.,Z+-]+)?$/;
+
+/** A machine-readable date in its hidden wrapper, as the API sends Wikipedia's once the style is
+ * gone: `<span>(<span class="bday">1879-03-14</span>)</span>`, which read "Born (1879-03-14)14
+ * March 1879" (2026-11-10 trawl). Only this shape: brackets and nothing else around one element
+ * of a date class whose text is a date written for machines. The brackets go with it. */
+function hiddenDateWrapper(el: Element, tag: string): boolean {
+  if (tag !== 'span' || el.children.length !== 1) return false;
+  const only = el.children[0]!;
+  if (!MICROFORMAT_CLASSES.some((c) => only.classList.contains(c))) return false;
+  if (!MACHINE_DATE.test((only.textContent ?? '').trim())) return false;
+  for (const n of Array.from(el.childNodes))
+    if (n.nodeType === Node.TEXT_NODE && !/^[\s()]*$/.test(n.textContent ?? '')) return false;
+  return true;
+}
+
+/** How many headings make a page long enough for a contents box, and how many it lists. */
+export const CONTENTS_MIN = 4;
+const CONTENTS_MAX = 250;
+const CONTENTS_MIN_TEXT = 2500; // characters of page text
+const CONTENTS_END = 'toc-end';
+
+/**
+ * A contents box for a long page, from its own `h2` and `h3`: a navigation landmark holding a folded
+ * list (one tab stop until it is opened), with a link past itself. Placed before the first heading.
+ * Each heading is named by the id it has, or is given one in the sanitiser's namespace (`pg-toc-N`,
+ * never one the page already uses). Not built when the page brings its own (a man page's Sections
+ * box, a wiki's own `#toc`), nor for headings inside a box of the reader's own or a table.
+ */
+function addContents(out: DocumentFragment): void {
+  // The page's own: a man page's Sections box, a wiki's table of contents (a list of links, not a
+  // bare `<a name="toc">`). A question page is a thread of posts, not sections of one text.
+  const own = out.querySelector(`#${anchorId('toc')}`);
+  if (own && own.querySelectorAll('a[href]').length >= 2) return;
+  if (out.querySelector(`#${anchorId('man-sections')}, [${ROLE_ATTR}^="thread-"]`)) return;
+  const headings = Array.from(out.querySelectorAll<HTMLElement>('h2, h3'))
+    .filter((hd) => !hd.closest(`[${ROLE_ATTR}], table`) && (hd.textContent ?? '').trim())
+    .slice(0, CONTENTS_MAX);
+  if (headings.length < CONTENTS_MIN) return;
+  // A page of a few lines needs no list of them (a dictionary entry of four short senses).
+  if ((out.textContent ?? '').length < CONTENTS_MIN_TEXT) return;
+  // The first element of each id: a heading that shares its id with an earlier element (two
+  // "History" sections), or has an empty one, cannot be reached by it and is given its own.
+  const firstOf = new Map<string, Element>();
+  for (const e of out.querySelectorAll('[id]')) if (!firstOf.has(e.id)) firstOf.set(e.id, e);
+  let n = 0;
+  const list = document.createElement('ol');
+  let sub: HTMLElement | null = null;
+  let last: HTMLElement | null = null;
+  for (const hd of headings) {
+    if (!hd.id || hd.id === anchorId('') || firstOf.get(hd.id) !== hd) {
+      do n += 1;
+      while (firstOf.has(anchorId(`toc-${n}`)));
+      hd.id = anchorId(`toc-${n}`);
+      firstOf.set(hd.id, hd);
+    }
+    const a = document.createElement('a');
+    a.setAttribute('href', `#${hd.id}`);
+    a.dataset.anchor = hd.id;
+    a.dir = 'auto';
+    // Without a wiki's "[edit]" link, which is the heading's text once its class is gone.
+    a.textContent = (hd.textContent ?? '')
+      .replace(/\s+/g, ' ')
+      .replace(/\s*\[\s*edit[^\]]{0,24}\]\s*$/i, '')
+      .trim()
+      .slice(0, 160);
+    const li = document.createElement('li');
+    li.appendChild(a);
+    if (hd.localName === 'h3' && last) {
+      if (!sub) {
+        sub = document.createElement('ol');
+        last.appendChild(sub);
+      }
+      sub.appendChild(li);
+    } else {
+      list.appendChild(li);
+      // Only a section holds subsections: an h3 before any h2 stands beside the ones after it.
+      if (hd.localName === 'h2') last = li;
+      sub = null;
+    }
+  }
+  const nav = document.createElement('nav');
+  nav.setAttribute(ROLE_ATTR, CONTENTS_ROLE);
+  nav.setAttribute('aria-label', 'Contents');
+  // The reader's own words, in English whatever the page's language: not the page's to translate
+  // (`core/translate.ts` leaves `[data-mt]` alone), and kept whole in a right-to-left page.
+  nav.setAttribute('data-mt', 'ui');
+  const ours = (text: string): HTMLElement => {
+    const b = document.createElement('bdi');
+    b.lang = 'en';
+    b.textContent = text;
+    return b;
+  };
+  const box = document.createElement('details');
+  const summary = document.createElement('summary');
+  summary.appendChild(ours(`Contents (${headings.length} sections)`));
+  let endId = anchorId(CONTENTS_END);
+  for (let i = 2; firstOf.has(endId); i++) endId = anchorId(`${CONTENTS_END}-${i}`);
+  const skip = document.createElement('a');
+  skip.setAttribute('href', `#${endId}`);
+  skip.dataset.anchor = endId;
+  skip.appendChild(ours('Skip the contents'));
+  const skipLine = document.createElement('p');
+  skipLine.appendChild(skip);
+  box.append(summary, skipLine, list);
+  nav.appendChild(box);
+  const end = document.createElement('span');
+  end.id = endId;
+  // Before the first heading: outside a link, a list or a quotation that holds it, and before the
+  // folded section it is the title of (a box inside a link would follow the link when opened).
+  let at: Element = headings[0]!;
+  for (let p = at.parentElement; p; p = p.parentElement)
+    if (/^(?:a|li|ul|ol|dl|dd|dt|details|summary|blockquote)$/.test(p.localName)) at = p;
+  at.before(nav, end);
+}
+
+/** The first infobox of an article sits after its lead paragraph, not before it: on a narrow screen
+ * the reader meets the subject before a screen of facts, and on a wide one the box floats beside
+ * the text that follows (the wrapper floats, never the table). A move in the page, done once here. */
+function infoboxAfterLead(box: Element | undefined): void {
+  if (!box) return;
+  let n = box.nextElementSibling;
+  for (let i = 0; n && i < 12; i++, n = n.nextElementSibling) {
+    if (/^(?:h[1-6]|details|nav|table)$/.test(n.localName) || n.hasAttribute(ROLE_ATTR)) return;
+    if (n.localName === 'p' && (n.textContent ?? '').trim().length >= 40) {
+      n.after(box);
+      return;
+    }
+  }
+}
+
+/** Open every folded section (`<details>`) around a place in the page, so that landing on it
+ * shows it: wiki archives fold each section with its heading as the summary. */
+export function revealAnchor(el: Element): void {
+  for (let d = el.closest('details'); d; d = d.parentElement?.closest('details') ?? null) {
+    // A heading that is its section's own summary is visible folded; its section opens all the same.
+    (d as HTMLDetailsElement).open = true;
+  }
+}
 
 /** Wiki template leftovers in a page's text: a parameter never filled in (`{{{name}}}`), and a category
  * or file link with no name (`[[Category:]]`, `[[File:|thumb|]]`, an unsigned comment's `[[User:|]]`
@@ -808,6 +965,8 @@ export function sanitizeDocumentHtml(
   let inNavigation = 0;
   let inCode = 0;
   let emptied = 0; // text nodes that were only template leftovers
+  /** The infoboxes kept, in page order: the layout pass works from this list, not from a search. */
+  const infoboxes: Element[] = [];
 
   const walk = (src: Node, dest: Node): void => {
     for (const child of Array.from(src.childNodes)) {
@@ -862,9 +1021,17 @@ export function sanitizeDocumentHtml(
           continue;
         }
       }
-      if (DROP.has(tag) || HIDDEN_CLASSES.some((c) => el.classList.contains(c))) {
+      if (
+        DROP.has(tag) ||
+        HIDDEN_CLASSES.some((c) => el.classList.contains(c)) ||
+        hiddenDateWrapper(el, tag)
+      ) {
         seeDropped(el, tag);
         stats.removed += 1;
+        // A hidden element can still be a place links lead to (`<span class="mw-empty-elt" id>`).
+        const id = DROP.has(tag) ? null : el.getAttribute('id');
+        if (id)
+          dest.appendChild(Object.assign(document.createElement('span'), { id: anchorId(id) }));
         continue;
       }
       if (tag === 'math') {
@@ -981,6 +1148,16 @@ export function sanitizeDocumentHtml(
         const box = document.createElement('div');
         box.setAttribute(ROLE_ATTR, TABLE_SCROLL_ROLE);
         box.appendChild(copy);
+        if (el.classList.contains('infobox')) {
+          // An article's box of facts: its own wrapper around the scroll box, which is what the
+          // page styles lay out (classes are gone by now).
+          const info = document.createElement('div');
+          info.setAttribute(ROLE_ATTR, INFOBOX_ROLE);
+          info.appendChild(box);
+          infoboxes.push(info);
+          dest.appendChild(info);
+          continue;
+        }
         dest.appendChild(box);
         continue;
       }
@@ -1005,6 +1182,8 @@ export function sanitizeDocumentHtml(
       before = before.previousSibling;
     if (blank(p) && blank(before)) p.remove();
   }
+  infoboxAfterLead(infoboxes[0]);
+  addContents(out);
   // A link to a place in the page that is not there (a dropped navigation bar) is plain text.
   const ids = new Set([...out.querySelectorAll('[id]')].map((e) => e.id));
   for (const a of out.querySelectorAll<HTMLAnchorElement>('a[data-anchor]')) {
