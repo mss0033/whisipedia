@@ -290,6 +290,19 @@ sources:
     status: active
     license: CC-BY-SA-4.0
     legal_basis: open-license
+    # The sites that write formulas as $...$ (MathJax upstream; no page script runs here). One source of
+    # many sites: on the others a dollar sign is a price. electronics and ham write \$...\$ for this very
+    # reason and are left out. Only the math site was sampled (2026-11-28); the reader typesets only
+    # what looks like TeX and leaves anything else as written.
+    math:
+      dollars: [math.stackexchange.com, mathoverflow.net, physics.stackexchange.com, stats.stackexchange.com,
+        cstheory.stackexchange.com, cs.stackexchange.com, quant.stackexchange.com, scicomp.stackexchange.com,
+        dsp.stackexchange.com, datascience.stackexchange.com, ai.stackexchange.com,
+        astronomy.stackexchange.com, chemistry.stackexchange.com, crypto.stackexchange.com,
+        earthscience.stackexchange.com, economics.stackexchange.com, matheducators.stackexchange.com,
+        hsm.stackexchange.com, or.stackexchange.com, quantumcomputing.stackexchange.com,
+        mattermodeling.stackexchange.com, proofassistants.stackexchange.com,
+        computergraphics.stackexchange.com]
     access: {adapter: kiwix-opds, selector: {category: stack_exchange, lang: eng}}
     update: {cadence: P3M, strategy: snapshot-retention}
     size: {zim_bytes: 191.1e9, raw_2024_dump_bytes: 99.1e9, measured: true, as_of: 2026-10-09}
@@ -316,6 +329,7 @@ sources:
     status: candidate
     license: LicenseRef-US-Gov-PD
     legal_basis: public-domain
+    text_layout: lines  # a question heading, a paragraph and a list item each have their own line
     access:
       adapter: doc-collection
       issuer: US National Library of Medicine
@@ -2389,6 +2403,7 @@ sources:
     status: active
     license: LicenseRef-per-item
     legal_basis: open-license
+    math: dollars  # $...$ and $$...$$ throughout
     access:
       adapter: kiwix-opds
       selector: {name: stacks.math.columbia.edu_en_all}
@@ -3700,6 +3715,7 @@ sources:
     status: active
     license: CC-BY-SA-3.0
     legal_basis: open-license
+    math: dollars  # formulas are written $...$ for the MathJax the page ships; no script runs here
     access:
       adapter: kiwix-opds
       selector: {name: proofwiki.org_en_all, flavour: maxi}
@@ -4023,6 +4039,7 @@ sources:
     status: active
     license: LicenseRef-US-Gov-PD
     legal_basis: public-domain
+    text_layout: lines  # one line per block of the label (a heading, a paragraph, a list item)
     # The full SPL release: prescription prescribing information, OTC Drug Facts, vaccines and other
     # biologics (the remainder set) and animal drugs; homeopathic labels are left out. One document
     # per label; a repackaged label with the same text is read once (wsp_adapters.dailymed).
@@ -4319,6 +4336,7 @@ sources:
     status: candidate
     license: OGL-UK-3.0
     legal_basis: open-license
+    text_layout: lines  # one provision, heading or list item to a line; no hard wraps
     access:
       adapter: doc-collection
       rate: {requests_per_second: 0.2, concurrency: 1}  # robots.txt: Crawl-delay 5
@@ -4409,6 +4427,7 @@ sources:
     status: candidate
     license: CC-BY-SA-4.0
     legal_basis: open-license
+    text_layout: verse  # a line of the text is a line of the poem; a blank line ends a stanza
     access:
       adapter: doc-collection
       rate: {requests_per_second: 1, concurrency: 1}
@@ -4468,6 +4487,8 @@ sources:
     status: paused  # by hand: github.com's robots.txt disallows release downloads to robots
     license: LicenseRef-PD-classical-texts
     legal_basis: public-domain
+    # A couplet is two lines and a blank line ends it: the reader keeps every line (trawl P4-1).
+    text_layout: verse
     access:
       adapter: doc-collection
       issuer: Ganjoor
@@ -4504,6 +4525,9 @@ sources:
     status: candidate
     license: LicenseRef-PD-dump
     legal_basis: public-domain
+    # Half the works are poems, the rest prose with one paragraph to a line: either way a line is a
+    # line. (A prose paragraph wraps as any long line of verse does.)
+    text_layout: verse
     access:
       adapter: doc-collection
       issuer: Project Ben-Yehuda

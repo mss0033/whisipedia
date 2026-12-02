@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from typing import Literal, cast
 
 from wsp_api.schemas import DocKind, SourceHealth
 from wsp_core.model import Generation, GenerationStatus, SourceSpec, SourceStatus
@@ -55,6 +56,32 @@ def domain_name(domain: str) -> str:
 def raw_str(spec: SourceSpec, key: str) -> str | None:
     value = spec.raw.get(key)
     return value.strip() or None if isinstance(value, str) else None
+
+
+def text_layout_of(spec: SourceSpec | None) -> Literal["lines", "verse"] | None:
+    """The registry's ``text_layout``: how the lines of the source's plain text read. ``None`` is
+    wrapped prose, where a single newline is only a line wrap (the reader joins such lines)."""
+    value = None if spec is None else spec.raw.get("text_layout")
+    return "lines" if value == "lines" else "verse" if value == "verse" else None
+
+
+def math_of(spec: SourceSpec | None, native_id: str) -> Literal["dollars"] | None:
+    """The registry's ``math``: ``"dollars"`` when this page writes formulas between dollar signs.
+
+    ``math: dollars`` names every page of the source; ``math: {dollars: [books]}`` names the pages of
+    those books only, a book being the first part of the native id with or without its
+    ``_<lang>_<flavour>`` tail (``math.stackexchange.com_en_all/questions/1`` is of
+    ``math.stackexchange.com``). Stack Exchange is one source of many sites, and a formula sign on
+    its money or travel site is a price."""
+    value = None if spec is None else spec.raw.get("math")
+    if value == "dollars":
+        return "dollars"
+    books = cast(Mapping[str, object], value).get("dollars") if isinstance(value, Mapping) else None
+    if not isinstance(books, (list, tuple)):
+        return None
+    book = native_id.partition("/")[0]
+    named = (b for b in cast(Sequence[object], books) if isinstance(b, str) and b)
+    return "dollars" if any(book == b or book.startswith(b + "_") for b in named) else None
 
 
 def related(spec: SourceSpec, specs: Sequence[SourceSpec], *, limit: int = 5) -> list[str]:

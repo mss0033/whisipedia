@@ -189,6 +189,45 @@ def test_an_ecpa_work_reads_as_its_words_with_their_own_spaces(tmp_path: Path) -
     assert doc.url == "https://www.eighteenthcenturypoetry.org/works/o5157-w0020.shtml"
 
 
+ECPA_STANZAS = """<TEI xmlns="http://www.tei-c.org/ns/1.0"><teiHeader><fileDesc><titleStmt>
+<title>SONG.</title><author>Amelia Opie</author></titleStmt></fileDesc></teiHeader>
+<text><body><div type="poem"><head>SONG.</head>
+<lg type="stanza" n="1">
+ <l n="1"><w>WHILE</w><c> </c><w>many</w><c> </c><w>a</w><c> </c><w>maid</w></l>
+ <l n="2"><w>Attempts</w><c> </c><w>thy</w><c> </c><w>heart</w><pc>;</pc><note>a gloss</note></l>
+</lg>
+<lg type="stanza" n="2">
+ <l n="3"><w>I</w><c> </c><w>still</w><c> </c><w>should</w><c> </c><w>scorn</w></l>
+ <q><l n="4"><w>And</w><c> </c><w>be</w><c> </c><w>blest</w><pc>.</pc></l></q>
+ <l n="5"><w>So</w><c> </c><w>ends</w></l>
+</lg>
+<p><w>A</w><c> </c><w>closing</w><c> </c><w>note</w><pc>.</pc></p>
+<l><w>One</w><c> </c><w>line</w><c> </c><w>alone</w></l>
+</div></body></text></TEI>"""
+
+
+def test_an_ecpa_poem_keeps_its_lines_and_its_stanzas(tmp_path: Path) -> None:
+    """Trawl 2026-11-10 (P4-1): every line was a paragraph of its own, a blank line after each, so a
+    reader could not tell a line's end from a stanza's."""
+    stored = tmp_path / "ecpa__bao18-w0300-1a2b3c4d.xml"
+    stored.write_text(ECPA_STANZAS)
+    (doc,) = list(read_snapshot(stored, "tei-ecpa", "bao18-w0300.xml"))
+    assert doc.text == (
+        "SONG.\n\n"
+        "WHILE many a maid\nAttempts thy heart;\n\n"
+        "I still should scorn\nAnd be blest.\nSo ends\n\n"  # a quoted line is of its stanza
+        "A closing note.\n\n"
+        "One line alone"
+    )
+    # The other TEI readers (TCP, FRUS, CTS, DTA) are prose: their line groups are not run together.
+    import xml.etree.ElementTree as ET
+
+    from wsp_adapters.doccollection.tei import blocks
+
+    prose = ET.fromstring("<lg><l>first line</l><l>second line</l></lg>")
+    assert blocks(prose) == "first line\n\nsecond line"
+
+
 DTA = """<TEI xmlns="http://www.tei-c.org/ns/1.0"><teiHeader><fileDesc><titleStmt>
 <title type="main">Der freymüthige Redner</title><title type="sub">Gedancken</title>
 <author><persName><surname>Weise</surname><forename>Christian</forename></persName></author>

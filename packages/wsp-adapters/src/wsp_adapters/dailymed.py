@@ -60,6 +60,7 @@ _PART = re.compile(
     r"Last Modified:\s*([A-Z][a-z]{2} \d{1,2}, \d{4})"
 )
 _WS = re.compile(r"\s+")
+_BULLET = re.compile(r"\s*([\u25a0\u25aa])\s+")  # a Drug Facts square with its item after it
 
 
 def release_files(page: str, sets: Iterable[str]) -> tuple[list[RemoteFile], str | None]:
@@ -105,7 +106,20 @@ def _text(el: ET.Element) -> str:
 
     walk(el)
     lines = (_WS.sub(" ", part).strip() for part in "".join(out).split("\x00"))
-    return "\n".join(line for line in lines if line and line != "Image")  # "Image": a figure's stand-in
+    # "Image": a figure's stand-in
+    return "\n".join(item for line in lines if line and line != "Image" for item in _items(line))
+
+
+def _items(line: str) -> list[str]:
+    """A Drug Facts paragraph that runs its list in one block ("The chance is higher if you ■ are age
+    60 or older ■ have had stomach ulcers") as its lead-in and one line per item, each keeping its
+    square (trawl 2026-11-10 P4-1: the items read as one run-on sentence). Only the label squares,
+    and only one with a space and words after it: a middle dot inside a unit ("ng•h/mL") is not a
+    list. A line that holds no such list is returned as it is."""
+    if "\u25a0" not in line and "\u25aa" not in line:
+        return [line]
+    parts = [part for part in _BULLET.sub(r"\n\1 ", line).split("\n") if part.strip("\u25a0\u25aa ")]
+    return parts if len(parts) > 1 else [line]
 
 
 def _attr(root: ET.Element, child: str, name: str) -> str:

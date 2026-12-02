@@ -102,6 +102,30 @@ def test_a_label_reads_as_its_sections_without_codes_cartons_or_highlights() -> 
     assert doc.url_native == "https://dailymed.nlm.nih.gov/dailymed/drugInfo.cfm?setid=set-a"
 
 
+def test_a_drug_facts_list_run_into_one_paragraph_reads_one_item_to_a_line() -> None:
+    """Trawl 2026-11-10 (P4-1): "The chance is higher if you ■ are age 60 or older ■ have had stomach
+    ulcers" was stored, and so read, as one run-on line."""
+    body = (
+        "The chance is higher if you:\u25a0 are age 60 or older\n     \u25a0 have had stomach ulcers "
+        "\u25aa take a blood thinning drug</paragraph><paragraph>\u25a0 shake well</paragraph>"
+        "<paragraph>AUC was 12 ng\u2022h/mL \u2022 in adults</paragraph><paragraph>\u25a0</paragraph>"
+        "<paragraph>ends"
+    )
+    doc = label_record(spl("set-o", "IBUPROFEN", "ACME", body, kind="HUMAN OTC DRUG LABEL"), "dailymed", "PD")
+    assert doc is not None
+    assert doc.text.split("\n\n", 1)[1].split("\n") == [
+        "1 INDICATIONS AND USAGE",
+        "The chance is higher if you:",
+        "\u25a0 are age 60 or older",
+        "\u25a0 have had stomach ulcers",
+        "\u25aa take a blood thinning drug",
+        "\u25a0 shake well",  # already a line of its own: as it was
+        "AUC was 12 ng\u2022h/mL \u2022 in adults",  # a middle dot is not a label square
+        "\u25a0",  # a square alone (an item's caption) is kept as it was
+        "ends see ( 5.1 )",
+    ]
+
+
 class TestDailyMedContract(SourceAdapterContract):
     @pytest.fixture
     def adapter(self) -> SourceAdapter:

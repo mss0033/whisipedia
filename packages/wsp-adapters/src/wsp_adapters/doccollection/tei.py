@@ -77,22 +77,26 @@ def _flat(el: ET.Element | None) -> str:
     return "" if el is None else _WS.sub(" ", "".join(el.itertext())).strip()
 
 
-def blocks(el: ET.Element, *, numbered: bool = False) -> str:
+def blocks(el: ET.Element, *, numbered: bool = False, verse: bool = False) -> str:
     """Paragraph text of ``el``: a blank line between blocks, footnotes and page breaks left out. With
-    ``numbered``, a CTS chapter's number opens its first paragraph."""
-    out: list[str] = []
+    ``numbered``, a CTS chapter's number opens its first paragraph. With ``verse``, the lines of one
+    line group (``<l>`` under the same ``<lg>``, through any ``<q>`` or ``<seg>`` between; else under
+    the same parent) follow each other on single lines and a blank line ends the group: a stanza
+    reads as a stanza, not as so many paragraphs."""
+    out: list[tuple[str, int]] = []  # text, and the line group it is a line of (0: none)
     line: list[str] = []
     pending = ""
+    group_is_lg = [False]  # the walk is inside a line group
 
-    def flush() -> None:
+    def flush(group: int = 0) -> None:
         nonlocal pending
         text = _WS.sub(" ", "".join(line)).strip()
         if text:
-            out.append(pending + text)
+            out.append((pending + text, group))
             pending = ""
         line.clear()
 
-    def walk(node: ET.Element) -> None:
+    def walk(node: ET.Element, group: int) -> None:
         nonlocal pending
         tag = _local(node.tag)
         if tag in _SKIP:
@@ -107,16 +111,28 @@ def blocks(el: ET.Element, *, numbered: bool = False) -> str:
             flush()
         if node.text:
             line.append(node.text)
+        # A line's group is its nearest <lg>; outside any, the element that holds it.
+        inside = id(node) if tag == "lg" or not group_is_lg[0] else group
+        was = group_is_lg[0]
+        group_is_lg[0] = was or tag == "lg"
         for child in node:
-            walk(child)
+            walk(child, inside)
+        group_is_lg[0] = was
         if block:
-            flush()
+            flush(group if verse and tag == "l" else 0)
         if node.tail:
             line.append(node.tail)
 
-    walk(el)
+    walk(el, 0)
     flush()
-    return "\n\n".join(out)
+    parts: list[str] = []
+    before = 0
+    for text, group in out:
+        if parts:
+            parts.append("\n" if group and group == before else "\n\n")
+        parts.append(text)
+        before = group
+    return "".join(parts)
 
 
 # --- FRUS ---------------------------------------------------------------------------------------
@@ -322,7 +338,9 @@ def ecpa_work(xml: bytes, stem: str) -> Iterator[TeiDoc]:
         # with the spaces in <c> elements; the layout whitespace between elements is not text.
         if el.tail is not None and not el.tail.strip():
             el.tail = ""
-    text = blocks(text_el)
+    # A poem's lines stay lines and its stanzas stay apart (trawl 2026-11-10 P4-1: every line was a
+    # paragraph of its own, so no reader could tell where a stanza ended).
+    text = blocks(text_el, verse=True)
     if not text:
         return
     stmt = root.find(f"{TEI}teiHeader/{TEI}fileDesc/{TEI}titleStmt")

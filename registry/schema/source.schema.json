@@ -37,7 +37,15 @@
         "scores": {"type": "object", "additionalProperties": {"type": "integer", "minimum": 0, "maximum": 5}},
         "notes": {"type": "string"},
         "index": {"type": "boolean", "description": "Refine and index for search (default true); false for sources served as stored or not text."},
-        "rank_prior": {"type": "number", "minimum": 0, "description": "Constant ranking bonus for this source's matches; overrides [index.domain_priors] for its first domain (0: none)."}
+        "rank_prior": {"type": "number", "minimum": 0, "description": "Constant ranking bonus for this source's matches; overrides [index.domain_priors] for its first domain (0: none)."},
+        "text_layout": {"enum": ["lines", "verse"], "description": "How the lines of this source's plain text read (sent on each document; default: wrapped prose, where a single newline is only a line wrap). lines: every line is a paragraph of its own (a drug label, an Act). verse: every line is a line of verse and a blank line ends a stanza."},
+        "math": {
+          "description": "TeX delimiters this source's pages use beyond \\( \\) and \\[ \\] (sent on each document). dollars: $...$ and $$...$$ on every page; {dollars: [books]}: only on pages of the named books (the first part of the native id, with or without its _<lang>_<flavour> tail).",
+          "oneOf": [
+            {"const": "dollars"},
+            {"type": "object", "required": ["dollars"], "additionalProperties": false, "properties": {"dollars": {"type": "array", "minItems": 1, "uniqueItems": true, "items": {"type": "string", "pattern": "^[a-z0-9][a-z0-9.-]*$"}}}}
+          ]
+        }
       },
       "allOf": [
         {

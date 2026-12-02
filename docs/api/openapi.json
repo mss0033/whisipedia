@@ -5117,6 +5117,35 @@
             ],
             "description": "Set when `html` is another source's page for this title; `vault` then describes that page's file."
           },
+          "text_layout": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "lines",
+                  "verse"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Text Layout",
+            "description": "How the lines of `text` read (registry `text_layout`). `lines`: every line is a paragraph of its own (a drug label, an Act). `verse`: every line is a line of verse and a blank line ends a stanza. Absent: wrapped prose, where a single newline is only a line wrap."
+          },
+          "math": {
+            "anyOf": [
+              {
+                "type": "string",
+                "const": "dollars"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Math",
+            "description": "`dollars` when the page in `html` writes TeX between dollar signs (`$…$`, `$$…$$`) beside `\\(…\\)` (registry `math`: ProofWiki, the Stacks project, the mathematical Stack Exchange sites). Absent: a dollar sign on the page is a dollar sign."
+          },
           "original": {
             "anyOf": [
               {
@@ -5170,6 +5199,8 @@
           "parts",
           "copies",
           "rendition",
+          "text_layout",
+          "math",
           "original",
           "section"
         ],

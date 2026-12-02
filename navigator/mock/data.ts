@@ -55,6 +55,9 @@ export interface FixtureDoc {
   original?: OriginalFile;
   /** Other copies of the same work (registry access.copies): `[source, native id, why]`. */
   copies?: Array<[string, string, string]>;
+  /** How the text's lines read and whether the page writes TeX in dollar signs (registry keys). */
+  text_layout?: 'lines' | 'verse';
+  math?: 'dollars';
 }
 
 const T = (d: string) => `${d}T00:00:00Z`;

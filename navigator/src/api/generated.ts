@@ -297,6 +297,10 @@ export interface Document {
   copies: Array<OtherCopy>;
   /** Set when `html` is another source's page for this title; `vault` then describes that page's file. */
   rendition: Rendition | null;
+  /** How the lines of `text` read (registry `text_layout`). `lines`: every line is a paragraph of its own (a drug label, an Act). `verse`: every line is a line of verse and a blank line ends a stanza. Absent: wrapped prose, where a single newline is only a line wrap. */
+  text_layout: 'lines' | 'verse' | null;
+  /** `dollars` when the page in `html` writes TeX between dollar signs (`$…$`, `$$…$$`) beside `\(…\)` (registry `math`: ProofWiki, the Stacks project, the mathematical Stack Exchange sites). Absent: a dollar sign on the page is a dollar sign. */
+  math: 'dollars' | null;
   /** The stored original file, for documents refined from one (PDFs, maps). */
   original: OriginalFile | null;
   /** Id of the part of `html` this address stands for: the page is a redirect to a section of another page (served as that page). Clients scroll to it. */

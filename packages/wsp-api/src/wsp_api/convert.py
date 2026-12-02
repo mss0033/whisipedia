@@ -184,6 +184,10 @@ def document(
         original=original_of(doc),
         section=section,
         parts=parts,
+        text_layout=sites.text_layout_of(spec),
+        # The page on screen is this source's own: another source's page for the title (a rendition)
+        # follows its own source's rules, and none of those writes formulas in dollar signs.
+        math=sites.math_of(spec, doc.native_id) if html is not None and rendition is None else None,
     )
 
 

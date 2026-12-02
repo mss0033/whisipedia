@@ -399,6 +399,18 @@ class Document(_Wire):
         description="Set when `html` is another source's page for this title; `vault` then describes "
         "that page's file.",
     )
+    text_layout: Literal["lines", "verse"] | None = Field(
+        default=None,
+        description="How the lines of `text` read (registry `text_layout`). `lines`: every line is a "
+        "paragraph of its own (a drug label, an Act). `verse`: every line is a line of verse and a blank "
+        "line ends a stanza. Absent: wrapped prose, where a single newline is only a line wrap.",
+    )
+    math: Literal["dollars"] | None = Field(
+        default=None,
+        description="`dollars` when the page in `html` writes TeX between dollar signs (`$…$`, `$$…$$`) "
+        "beside `\\(…\\)` (registry `math`: ProofWiki, the Stacks project, the mathematical Stack "
+        "Exchange sites). Absent: a dollar sign on the page is a dollar sign.",
+    )
     original: OriginalFile | None = Field(
         default=None, description="The stored original file, for documents refined from one (PDFs, maps)."
     )

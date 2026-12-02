@@ -427,6 +427,8 @@ export function document(
     banner: d.banner ?? null,
     original: d.original ?? null,
     rendition: null,
+    text_layout: d.text_layout ?? null,
+    math: d.format === 'html' ? (d.math ?? null) : null,
     section: null,
     parts: null,
   };

@@ -342,6 +342,8 @@ class Document(_Wire):
         "complete rendering of a page whose text here is partial.",
     )
     rendition: Rendition | None = None
+    text_layout: Literal["lines", "verse"] | None = None
+    math: Literal["dollars"] | None = None
     original: OriginalFile | None = None
     section: str | None = None
 
