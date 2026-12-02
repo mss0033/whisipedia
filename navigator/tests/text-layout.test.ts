@@ -183,6 +183,57 @@ describe('a text of one unit per line keeps them (trawl 2026-11-10, F5-1)', () =
     );
   });
 
+  it('takes no sentence for a heading: not one in capitals, not one that ends in a question', () => {
+    // 2026-12-02 verification: each of these was a heading in the outline a screen reader reads.
+    const el = renderPlainText(
+      [
+        'WARNINGS',
+        'KEEP OUT OF REACH OF CHILDREN.',
+        'TAMPER EVIDENT: DO NOT USE IF SEAL IS BROKEN.',
+        'Tell your doctor if you are allergic. Are you pregnant?',
+        'You should ask: is it safe to take with other drugs?',
+        'What is ibuprofen?',
+      ].join('\n\n'),
+      false,
+      { layout: 'lines' },
+    );
+    expect([...el.querySelectorAll('h2, h3')].map((h) => h.textContent)).toEqual([
+      'WARNINGS',
+      'What is ibuprofen?',
+    ]);
+    expect(el.querySelectorAll('p.line')).toHaveLength(4);
+    // The same lines opening a block of several: no heading either.
+    const blocks = renderPlainText(
+      'Tell your doctor. Are you pregnant?\nSecond line of the block.\n\nKEEP OUT OF REACH OF CHILDREN!\nMore.',
+      false,
+      { layout: 'lines' },
+    );
+    expect(blocks.querySelectorAll('h2, h3')).toHaveLength(0);
+    // An abbreviation or a label is no sentence break: these questions are headings still.
+    const asked = [
+      'What is St. John’s wort?',
+      'What is the U.S. dose?',
+      'What is hepatitis A vs. hepatitis B?',
+      'FAQ: what is it?',
+      '¿Qué es la diabetes?',
+      'What are vitamins A, D, and E?',
+    ];
+    const heads = renderPlainText(asked.join('\n\n'), false, { layout: 'lines' });
+    expect([...heads.querySelectorAll('h3')].map((h) => h.textContent)).toEqual(asked);
+  });
+
+  it('reads a long label in time that grows with its length', () => {
+    // 20,000 lines took 9 s: the children were counted again for every line.
+    const t0 = performance.now();
+    const label = renderPlainText(
+      Array.from({ length: 20_000 }, (_, i) => `line ${i}`).join('\n'),
+      false,
+      { layout: 'lines' },
+    );
+    expect(label.querySelectorAll('p.line')).toHaveLength(20_000);
+    expect(performance.now() - t0).toBeLessThan(3000);
+  });
+
   it('sets a block that follows a blank line apart, whatever it starts with', () => {
     const el = renderPlainText(
       'Also called: HbA1C\n\nA sentence that opens the next block.\n\n- an item',

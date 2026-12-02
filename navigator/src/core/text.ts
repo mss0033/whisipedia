@@ -142,7 +142,8 @@ const PROSE_LINE = 160; // characters: longer than any line of verse
  * are longer than a line of verse, and the caller reflows it as paragraphs.
  */
 function renderVerse(text: string, autoDir: boolean): HTMLElement | null {
-  const lines = text.split('\n').map((l) => l.replace(/\s+$/, ''));
+  // `trimEnd`, not a pattern: `/\s+$/` retries from every space of a long run inside a line.
+  const lines = text.split('\n').map((l) => l.trimEnd());
   const full = lines.filter((l) => l.trim());
   if (!full.length) return null;
   // Prose after all: most of its characters are in lines longer than any line of verse.
@@ -221,7 +222,16 @@ function isShouted(t: string): boolean {
 /** Capitals as a heading of a line-per-unit text: words, not a code ("NDC 50804-180-01", "USP",
  * "N/A", a table cell "UK"). */
 function isShoutedHeading(t: string): boolean {
-  return isShouted(t) && !/\d/.test(t) && /\p{Lu}{4}/u.test(t);
+  // Not a sentence in capitals ("KEEP OUT OF REACH OF CHILDREN."): a title does not end as one.
+  return isShouted(t) && !/\d/.test(t) && /\p{Lu}{4}/u.test(t) && !/[.!,;]$/.test(t);
+}
+
+/** Does the line hold more than one sentence, or a clause leading into another ("Tell your doctor
+ * if you are allergic. Are you pregnant?", "You should ask: is it safe?")? A full stop after a
+ * whole word and before a capital; a colon after three words or more. Not an abbreviation ("St.
+ * John's wort", "the U.S. dose", "A vs. B") nor a label ("FAQ: what is it?"). */
+function hasSentenceBreak(t: string): boolean {
+  return /\p{Ll}{3,}[.!?？]\s+\p{Lu}/u.test(t) || /\S+\s+\S+\s+\S+[:;]\s/.test(t);
 }
 
 function renderLines(text: string, autoDir: boolean): HTMLElement {
@@ -233,7 +243,8 @@ function renderLines(text: string, autoDir: boolean): HTMLElement {
   for (const l of text.split('\n')) if (ENUMERATOR.test(l.trim())) provisions += 1;
   const put = (el: HTMLElement, first: boolean): HTMLElement => {
     if (autoDir) el.dir = 'auto';
-    if (first && div.childElementCount) el.classList.add('block-start');
+    // `firstElementChild`, not a count: counting the children for every line is quadratic.
+    if (first && div.firstElementChild) el.classList.add('block-start');
     div.appendChild(el);
     return el;
   };
@@ -251,7 +262,7 @@ function renderLines(text: string, autoDir: boolean): HTMLElement {
         if (!list) {
           // The list runs the way the page does (its marks on the page's side); an item by its own.
           list = document.createElement('ul');
-          if (first && div.childElementCount) list.classList.add('block-start');
+          if (first && div.firstElementChild) list.classList.add('block-start');
           div.appendChild(list);
         }
         const li = document.createElement('li');
@@ -280,9 +291,11 @@ function renderLines(text: string, autoDir: boolean): HTMLElement {
         lines.length > 1 &&
         t.length <= 60 &&
         /^[\p{Lu}¿¡]/u.test(t) &&
-        !/[.,;:]$/.test(t) &&
-        !t.includes(': ');
-      const question = t.length <= 80 && /[?？]$/.test(t);
+        !/[.,;:!]$/.test(t) &&
+        !t.includes(': ') &&
+        !hasSentenceBreak(t);
+      // A question that is the whole line, not the end of a line of sentences.
+      const question = t.length <= 80 && /[?？]$/.test(t) && !hasSentenceBreak(t);
       if (isShoutedHeading(t)) put(document.createElement('h2'), first).appendChild(linkify(t));
       else if (numbered) {
         const h3 = put(document.createElement('h3'), first);
