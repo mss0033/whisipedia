@@ -563,16 +563,24 @@ const MACHINE_DATE = /^\d{4}(?:-\d{2}){0,2}(?:[T ][\d:.,Z+-]+)?$/;
 
 /** A machine-readable date in its hidden wrapper, as the API sends Wikipedia's once the style is
  * gone: `<span>(<span class="bday">1879-03-14</span>)</span>`, which read "Born (1879-03-14)14
- * March 1879" (2026-11-10 trawl). Only this shape: brackets and nothing else around one element
- * of a date class whose text is a date written for machines. The brackets go with it. */
+ * March 1879" (2026-11-10 trawl). Only this shape: an opening bracket, one `<span>` of a date
+ * class whose text is a date written for machines, a closing bracket, and nothing else. The
+ * brackets go with it. A date with no brackets round it, or in an `<abbr>` or a `<time>`, is one a
+ * page shows (an hCalendar event's "2007-10-05"), and stays. */
 function hiddenDateWrapper(el: Element, tag: string): boolean {
   if (tag !== 'span' || el.children.length !== 1) return false;
   const only = el.children[0]!;
+  if (only.localName !== 'span') return false;
   if (!MICROFORMAT_CLASSES.some((c) => only.classList.contains(c))) return false;
   if (!MACHINE_DATE.test((only.textContent ?? '').trim())) return false;
-  for (const n of Array.from(el.childNodes))
-    if (n.nodeType === Node.TEXT_NODE && !/^[\s()]*$/.test(n.textContent ?? '')) return false;
-  return true;
+  let before = '';
+  let after = '';
+  // Text nodes only: the date's element is the one child, and a comment is not text.
+  for (let n = only.previousSibling; n; n = n.previousSibling)
+    if (n.nodeType === Node.TEXT_NODE) before = (n.textContent ?? '') + before;
+  for (let n = only.nextSibling; n; n = n.nextSibling)
+    if (n.nodeType === Node.TEXT_NODE) after += n.textContent ?? '';
+  return before.trim() === '(' && after.trim() === ')';
 }
 
 /** How many headings make a page long enough for a contents box, and how many it lists. */
@@ -594,8 +602,16 @@ function addContents(out: DocumentFragment): void {
   const own = out.querySelector(`#${anchorId('toc')}`);
   if (own && own.querySelectorAll('a[href]').length >= 2) return;
   if (out.querySelector(`#${anchorId('man-sections')}, [${ROLE_ATTR}^="thread-"]`)) return;
+  // A heading's name: its text without a wiki's "[edit]" link, which is part of that text once
+  // its class is gone. Only that link's own words: "Sources [Edition of 1902]" is a title.
+  const nameOf = (hd: Element): string =>
+    (hd.textContent ?? '')
+      .replace(/\s+/g, ' ')
+      .replace(/\s*\[\s*edit(?:\s+source)?(?:\s*\|\s*edit(?:\s+source)?)?\s*\]\s*$/i, '')
+      .trim();
+  // A heading with no name (empty, or nothing but its "[edit]" link) gets no entry.
   const headings = Array.from(out.querySelectorAll<HTMLElement>('h2, h3'))
-    .filter((hd) => !hd.closest(`[${ROLE_ATTR}], table`) && (hd.textContent ?? '').trim())
+    .filter((hd) => !hd.closest(`[${ROLE_ATTR}], table`) && nameOf(hd))
     .slice(0, CONTENTS_MAX);
   if (headings.length < CONTENTS_MIN) return;
   // A page of a few lines needs no list of them (a dictionary entry of four short senses).
@@ -619,12 +635,8 @@ function addContents(out: DocumentFragment): void {
     a.setAttribute('href', `#${hd.id}`);
     a.dataset.anchor = hd.id;
     a.dir = 'auto';
-    // Without a wiki's "[edit]" link, which is the heading's text once its class is gone.
-    a.textContent = (hd.textContent ?? '')
-      .replace(/\s+/g, ' ')
-      .replace(/\s*\[\s*edit[^\]]{0,24}\]\s*$/i, '')
-      .trim()
-      .slice(0, 160);
+    // Cut by characters, never through one (an emoji is two code units).
+    a.textContent = Array.from(nameOf(hd)).slice(0, 160).join('');
     const li = document.createElement('li');
     li.appendChild(a);
     if (hd.localName === 'h3' && last) {
@@ -680,10 +692,25 @@ function addContents(out: DocumentFragment): void {
  * the text that follows (the wrapper floats, never the table). A move in the page, done once here. */
 function infoboxAfterLead(box: Element | undefined): void {
   if (!box) return;
+  const isLead = (e: Element): boolean =>
+    e.localName === 'p' && (e.textContent ?? '').trim().length >= 40;
+  // Only a box that stands before the lead moves. One the page already put after a paragraph, or
+  // in a later section, is where its author wanted it (it moved one paragraph further down).
+  // The page's own title (`<h1>`) above the box opens no section.
+  for (let b = box.previousElementSibling; b; b = b.previousElementSibling)
+    if (isLead(b) || /^h[2-6]$/.test(b.localName)) return;
   let n = box.nextElementSibling;
   for (let i = 0; n && i < 12; i++, n = n.nextElementSibling) {
-    if (/^(?:h[1-6]|details|nav|table)$/.test(n.localName) || n.hasAttribute(ROLE_ATTR)) return;
-    if (n.localName === 'p' && (n.textContent ?? '').trim().length >= 40) {
+    // Never past a heading, a folded section, a list or a block that holds a section: the lead is
+    // the paragraph right after the box (a hatnote, as a `<div>` or a `<dl>`, or a picture between
+    // them at most).
+    if (
+      /^(?:h[1-6]|details|nav|table|ul|ol)$/.test(n.localName) ||
+      n.hasAttribute(ROLE_ATTR) ||
+      n.querySelector('h1, h2, h3, h4, h5, h6')
+    )
+      return;
+    if (isLead(n)) {
       n.after(box);
       return;
     }

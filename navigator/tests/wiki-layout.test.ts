@@ -210,6 +210,70 @@ describe('a long wiki article (trawl 2026-11-10, F5-3)', () => {
     expect(shown.textContent).toBe('Concert: October 5 (doors at eight) 1879-03-14');
   });
 
+  it('drops a machine date only in its brackets, and moves only an infobox that stands before the lead', () => {
+    // 2026-12-02 verification: each of these dates was deleted from the page.
+    const bare = render(
+      '<p>On <span><span class="dtstart">2007-10-05</span></span> it opened.</p>',
+    );
+    expect(bare.textContent).toBe('On 2007-10-05 it opened.');
+    const half = render(
+      '<p>Film <span>(<span class="dtstart">2007-10-05</span></span> it opened.</p>',
+    );
+    expect(half.textContent).toContain('2007-10-05');
+    const abbr = render(
+      '<p>Film <span>(<abbr class="dtstart" title="2007-10-05">2007-10-05</abbr>)</span></p>',
+    );
+    expect(abbr.textContent).toBe('Film (2007-10-05)');
+    // The shape the hidden wrapper has still goes, spaces and all.
+    const hidden = render(
+      '<p>Born 14 March 1879<span>\u00a0( <span class="bday dtstart">1879-03-14</span> )</span> in Ulm.</p>',
+    );
+    expect(hidden.textContent).toBe('Born 14 March 1879 in Ulm.');
+    const noted = render(
+      '<p>Born 14 March 1879<span> (<!-- machine date --><span class="bday">1879-03-14</span>)</span> in Ulm.</p>',
+    );
+    expect(noted.textContent).toBe('Born 14 March 1879 in Ulm.');
+
+    const P = (t: string) => `<p>${t} is a paragraph long enough to be taken for the lead.</p>`;
+    const IB = '<table class="infobox"><tr><td>BOX</td></tr></table>';
+    const order = (html: string): string =>
+      [...render(html).children]
+        .map((e) =>
+          e.matches('[data-wsp-role="infobox"]') ? 'BOX' : (e.textContent ?? '').slice(0, 2),
+        )
+        .join(' ');
+    // Already after the lead: it went one paragraph further down.
+    expect(order(P('P1') + IB + P('P2') + P('P3'))).toBe('P1 BOX P2 P3');
+    // In a later section: the same.
+    expect(order(`${P('P1')}<h2>H2</h2>${IB}${P('P2')}${P('P3')}`)).toBe('P1 H2 BOX P2 P3');
+    // Never past a block that holds a section, nor past a list.
+    expect(order(`${IB}<div><h2>S1</h2>${P('in')}</div>${P('P9')}`)).toBe('BOX S1 P9');
+    expect(order(`${IB}<ul><li>li</li></ul>${P('P9')}`)).toBe('BOX li P9');
+    // The page's title above the box is no section, and a hatnote written as a list of one
+    // definition is no list of the article's.
+    expect(order(`<h1>T1</h1>${IB}${P('P1')}${P('P2')}`)).toBe('T1 P1 BOX P2');
+    expect(order(`${IB}<dl><dd>dd</dd></dl>${P('P1')}${P('P2')}`)).toBe('dd P1 BOX P2');
+    // Before the lead, a hatnote between them: after the lead.
+    expect(order(`${IB}<div>hn</div>${P('P1')}${P('P2')}`)).toBe('hn P1 BOX P2');
+  });
+
+  it('names a contents entry by its heading’s own words, and lists no heading without any', () => {
+    const page = render(
+      `${LONG}<h2 id="a">Sources [Edition of 1902]</h2><h2 id="b">Text [edited by J. Smith]</h2>` +
+        '<h2 id="c"><a href="x">[edit]</a></h2><h2 id="d">History [ edit | edit source ]</h2>' +
+        '<h2 id="e">Works[edit]</h2><h2 id="f">Legacy 😀</h2>',
+    );
+    const nav = page.querySelector('nav[data-wsp-role="contents"]')!;
+    expect([...nav.querySelectorAll('ol a')].map((a) => a.textContent)).toEqual([
+      'Sources [Edition of 1902]',
+      'Text [edited by J. Smith]',
+      'History',
+      'Works',
+      'Legacy 😀',
+    ]);
+    expect(nav.querySelector('summary')!.textContent).toBe('Contents (5 sections)');
+  });
+
   it('opens the folded sections around a place when the reader lands on it', () => {
     const html = `${sections(2)}<details><summary><h2 id="Folded">Folded</h2></summary><p>Inside.</p><details><summary><h3 id="Deep">Deep</h3></summary><p id="para">Deeper.</p></details></details><h2 id="Last">Last</h2>`;
     const page = render(html);
