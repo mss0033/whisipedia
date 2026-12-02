@@ -125,7 +125,10 @@ test('"the illustrated edition" opens the same book, and its contents links work
     const id = await anchor.getAttribute('data-anchor');
     await anchor.click();
     await expect.poll(() => visibleInViewport(page.locator(`[id="${id}"]`))).toBe(true);
-    expect(await nav.address()).toBe(before);
+    // The same page, at a place of its own: the address names the chapter, and Back returns.
+    expect((await nav.address()).startsWith(`${before}#`)).toBe(true);
+    await page.keyboard.press('Alt+ArrowLeft');
+    await expect.poll(() => nav.address()).toBe(before);
   });
 });
 

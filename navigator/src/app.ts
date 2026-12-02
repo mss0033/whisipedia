@@ -106,6 +106,13 @@ function isTransient(err: ApiRequestError): boolean {
   return err.status === 503 && TRANSIENT_CODES.has(err.code);
 }
 
+/** An address without its `#place`: the page it is a place of. */
+function pageOf(address: string): string {
+  const a = normalizeAddress(address) ?? address;
+  const hashAt = a.indexOf('#');
+  return hashAt === -1 ? a : a.slice(0, hashAt);
+}
+
 export class App implements AppServices {
   readonly api: WspClient;
   readonly storage: SafeStorage;
@@ -135,6 +142,8 @@ export class App implements AppServices {
   /** The stack entry of the page on screen, set when a page is shown: where its scroll is saved. */
   private shown: StackEntry | undefined;
   private seq = 0;
+  /** Pages shown so far: each rendering has its number (`StackEntry.view`). */
+  private views = 0;
   /** Automatic retries of a page whose last load failed transiently (503 while warming up). */
   private readonly transientTries = new Map<string, number>();
   private readonly transientRetryMs: number;
@@ -296,11 +305,97 @@ export class App implements AppServices {
     // the stack starts again, and an old entry's position may name another page.
     const there = typeof pos === 'number' ? this.stack.list()[pos] : undefined;
     if (there && typeof pos === 'number' && normalizeAddress(there.address) === addr) {
+      // Another place of the page on screen (a section followed from its contents): a move in the
+      // page, which is not loaded or built again.
+      if (
+        there.view !== undefined &&
+        there.view === this.shown?.view &&
+        pageOf(there.address) === pageOf(this.shown.address) // a map's entry moves with the map
+      ) {
+        this.returnToPlace(pos, there);
+        return;
+      }
       this.stack.go(pos);
       void this.load(there.address, 'none', {}, { scrollY: there.scrollY });
       return;
     }
     if (addr) void this.load(addr, 'push', {}, { pushState: false });
+  }
+
+  /**
+   * Follow a link to a place in the page on screen (an entry of its contents box, a footnote): the
+   * place gets its own address and one history entry, so Back returns to where the reader was and
+   * the address can be kept. The page stays as it is: nothing is loaded, nothing is built again.
+   */
+  private goToPlace(el: HTMLElement, link: HTMLElement): void {
+    const from = this.shown;
+    // Only from the page whose entry the stack is at, and not while another page is on its way
+    // (after Back is pressed and stopped, the page on screen is not the entry the browser is at):
+    // then the move is a scroll and no more.
+    const name = anchorName(el.id);
+    // Only a place its own address finds again (the same lookup as a page opened at a `#section`).
+    if (
+      from &&
+      from === this.stack.current &&
+      !this.loading &&
+      findAnchor(this.main, name) === el
+    ) {
+      const address = `${pageOf(from.address)}#${encodeURIComponent(name)}`;
+      // The place the reader is already at (the same entry clicked again, however the address in
+      // the entry spells it) is no new entry.
+      const here = parseAddress(from.address)?.fragment;
+      const same =
+        normalizeAddress(address) === normalizeAddress(from.address) ||
+        (!!here && findAnchor(this.main, here) === el);
+      if (!same) {
+        this.saveScroll();
+        from.link = new WeakRef(link);
+        const entry = this.stack.push(address, from.title);
+        if (from.view !== undefined) entry.view = from.view;
+        history.pushState({ pos: this.stack.position }, '', `#${address}`);
+        this.shown = entry;
+        this.setLocation(address);
+        this.updateButtons();
+      }
+    }
+    this.showPlace(el);
+  }
+
+  /** Bring a place of the page on screen into view, with focus on it: the next Tab and a screen
+   * reader go on from there. A place inside a folded section opens the section. */
+  private showPlace(el: HTMLElement): void {
+    revealAnchor(el);
+    el.scrollIntoView?.();
+    if (!el.hasAttribute('tabindex')) el.setAttribute('tabindex', '-1');
+    el.focus({ preventScroll: true });
+  }
+
+  /** Back or Forward to another entry of the page on screen: its saved place, and focus on the link
+   * the reader followed from it (else on the section the entry names, else on the page). */
+  private returnToPlace(pos: number, there: StackEntry): void {
+    if (this.loading) {
+      // A page on its way is given up, as for any Back: the reader asked for this place.
+      this.controller?.abort();
+      this.seq += 1;
+      this.endLoading('Document: Done.');
+    }
+    this.stack.go(pos);
+    this.shown = there;
+    this.setLocation(there.address);
+    this.updateButtons();
+    const link = there.link?.deref();
+    const fragment = parseAddress(there.address)?.fragment;
+    const section = fragment ? findAnchor(this.main, fragment) : null;
+    if (section) revealAnchor(section); // folded again since: the entry's place is shown
+    this.main.scrollTop = there.scrollY;
+    // The first of these that takes focus: a link in a box folded since takes none.
+    for (const target of [link && this.main.contains(link) ? link : null, section, this.main]) {
+      if (!target) continue;
+      if (target !== this.main && !target.hasAttribute('tabindex') && !target.matches('a[href]'))
+        target.setAttribute('tabindex', '-1');
+      target.focus({ preventScroll: true });
+      if (document.activeElement === target) break;
+    }
   }
 
   /* ------------------------------ navigation ---------------------------- */
@@ -429,7 +524,28 @@ export class App implements AppServices {
     this.shownLife?.abort();
     this.shownLife = life;
     this.shown = this.stack.current;
+    if (this.shown) {
+      // A new rendering: the entries of places in the page it replaces are not places in this one.
+      this.views += 1;
+      this.shown.view = this.views;
+      delete this.shown.link;
+    }
     this.main.replaceChildren(result.body);
+    // The same page again (Back from elsewhere, Reload): the entries next to this one that are
+    // places of this very page are places of the rendering now on screen, when the page has the
+    // place (the Time Machine's own address opens its box: another rendering). Never of an error
+    // page: Back from it asks for the page again.
+    if (this.shown && !result.status) {
+      const list = this.stack.list();
+      const page = pageOf(this.shown.address);
+      for (const step of [-1, 1])
+        for (let i = this.stack.position + step; list[i]; i += step) {
+          const e = list[i]!;
+          if (pageOf(e.address) !== page) break;
+          const place = parseAddress(e.address)?.fragment;
+          if (!place || findAnchor(this.main, place)) e.view = this.views;
+        }
+    }
     this.markVisited();
     this.setTitle(title);
     this.setLocation(address);
@@ -1103,12 +1219,7 @@ export class App implements AppServices {
       const el =
         findAnchor(this.main, anchorName(a.dataset.anchor)) ??
         document.getElementById(a.dataset.anchor);
-      if (el) {
-        revealAnchor(el); // a place inside a folded section: the section opens
-        el.scrollIntoView?.();
-        if (!el.hasAttribute('tabindex')) el.setAttribute('tabindex', '-1');
-        el.focus({ preventScroll: true });
-      }
+      if (el) this.goToPlace(el, a);
     } else if (a.getAttribute('href')?.startsWith('#') && a.getAttribute('href') !== '#content') {
       const addr = hashToAddress(a.getAttribute('href')!);
       if (addr) {

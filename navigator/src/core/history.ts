@@ -11,6 +11,11 @@ export interface StackEntry {
   address: string;
   title: string;
   scrollY: number;
+  /** Which rendering of a page the entry belongs to (the application's count of pages shown): the
+   * entries of the places visited inside one page on screen share it. */
+  view?: number;
+  /** The link followed from this entry to another place of the same page: where focus returns. */
+  link?: WeakRef<HTMLElement>;
 }
 
 export class SessionStack {
