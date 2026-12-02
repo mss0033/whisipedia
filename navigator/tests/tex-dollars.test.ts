@@ -138,6 +138,36 @@ describe('formulas written between dollar signs (trawl 2026-11-10, F5-2)', () =>
     expect(shown(false).querySelector('p')!.textContent).toBe('Then $2^$ and $\\frac{2}$.');
   });
 
+  it('never draws the prose between two display formulas, when the first is not one it reads', () => {
+    // Found on real ai and chemistry Stack Exchange pages (2026-12-02 verification): a display
+    // formula with a blank line in it was refused, its closing signs then opened a "formula" that
+    // ran to the next one's opening, and the sentence between was drawn as mathematics.
+    const text = 'So $$a = b\n\nc = d$$ I would really like to know if this is right $$x^2$$ end';
+    expect(dollarFormulas(text).map((f) => f.tex)).toEqual(['x^2']);
+    const el = page(`<p>${text}</p>`);
+    expect(typeset(el, { dollars: true })).toBe(1);
+    expect(raw(el)).toContain('I would really like to know if this is right');
+    expect(raw(el)).toContain('$$a = b');
+    // A sign inside the pair, or nothing in it: the same.
+    expect(dollarFormulas('$$a $ b$$ Then $$x^2$$').map((f) => f.tex)).toEqual(['x^2']);
+    expect(dollarFormulas('$$$$Then$$x^2$$').map((f) => f.tex)).toEqual(['x^2']);
+    // A shell's own process id, twice in a sentence, is not a formula between them.
+    expect(dollarFormulas('In bash $$ is the process id and $$ again is the same')).toEqual([]);
+    // A display formula with no command in it is still one.
+    expect(dollarFormulas('$$x = y + 1$$').map((f) => f.tex)).toEqual(['x = y + 1']);
+    expect(dollarFormulas('$$\n a + b = c \n$$')).toHaveLength(1);
+    // Nor does one that ends its sentence, opens with a bracket or names a unit stop being one.
+    for (const tex of [
+      'f(f(c)) = f(c) = c.',
+      'T(n) = 2 T(n/2) + O(n),',
+      '(4.78,2.29)',
+      '= 16x,',
+      'n = 1, 2, 3, ...',
+      '10 km = 10000 m',
+    ])
+      expect(dollarFormulas(['so $$', tex, '$$ and'].join('')).map((f) => f.tex)).toEqual([tex]);
+  });
+
   it('knows TeX from prose between two signs', () => {
     for (const tex of [
       'x',

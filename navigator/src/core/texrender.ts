@@ -266,13 +266,23 @@ export function looksLikeTex(body: string): boolean {
   return /[\p{L}\p{N}]/u.test(body);
 }
 
+/** The same question of a display body (`$$…$$`). Nobody writes a price between doubled signs, so
+ * the rules against a clause's punctuation do not apply (a displayed formula often ends its
+ * sentence: `$$f(c) = c.$$`); only running prose is refused, which is what stands between two
+ * unrelated pairs of signs. */
+function displayLooksLikeTex(body: string): boolean {
+  if (/\\[A-Za-z$]|[\^_{}]/.test(body)) return true;
+  return !/[A-Za-z]{2,}[\s,;.]+[A-Za-z]{2,}/.test(body) && /[\p{L}\p{N}]/u.test(body);
+}
+
 /** The formulas between dollar signs in one run of text: `$$…$$` (display) and `$…$`.
  *
  * Conservative on purpose, as MathJax's own rule is, and then more: the opening sign is not escaped
  * (`\$`), not doubled, not glued to a word or number before it ("US$5"), and is followed by
  * something other than a space; the closing sign follows something other than a space or a
  * backslash and is not followed by a digit ("$5 and $10", "$5-$10"); the body holds no dollar sign
- * and no blank line, and reads as TeX (`looksLikeTex`). */
+ * and no blank line, and reads as TeX (`looksLikeTex`). A display pair that fails this is passed
+ * over whole. */
 export function dollarFormulas(
   text: string,
 ): Array<{ at: number; end: number; tex: string; display: boolean }> {
@@ -288,18 +298,24 @@ export function dollarFormulas(
     if (text[at + 1] === '$') {
       // Display: up to the next `$$`, any line breaks inside but no blank line.
       const close = text.indexOf('$$', at + 2);
-      const tex = close < 0 ? '' : text.slice(at + 2, close);
-      if (
-        close < 0 ||
-        !tex.trim() ||
-        tex.includes('$') ||
-        /\n\s*\n/.test(tex) ||
-        tex.length > MAX_TEX
-      ) {
+      if (close < 0) {
         i = at + 2;
         continue;
       }
-      found.push({ at, end: close + 2, tex, display: true });
+      const tex = text.slice(at + 2, close);
+      // A pair that is not a formula is still a pair: the scan goes on after its closing signs.
+      // Were they given a turn as an opening, the prose up to the next formula's opening would be
+      // drawn as a formula ("$$a\n\nb$$ Then $$c$$" drew "Then"; 2026-12-02 verification, on real
+      // ai and chemistry Stack Exchange pages). Prose between two pairs of signs (a shell's `$$`)
+      // is not a formula either.
+      if (
+        tex.trim() &&
+        !tex.includes('$') &&
+        !/\n\s*\n/.test(tex) &&
+        tex.length <= MAX_TEX &&
+        displayLooksLikeTex(tex)
+      )
+        found.push({ at, end: close + 2, tex, display: true });
       i = close + 2;
       continue;
     }
