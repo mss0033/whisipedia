@@ -29,6 +29,7 @@ from xml.sax.saxutils import escape
 from wsp_cli import bootstrap
 from wsp_orchestrator.alerts import Alert, AlertSink, Severity, ack_state
 from wsp_orchestrator.store import ALERT_ACK_MAX as ACK_MAX
+from wsp_orchestrator.store import SEVERITY_RANK
 
 log = logging.getLogger("wsp.cli.notify")
 
@@ -141,54 +142,192 @@ def alert_sinks(cfg: Mapping[str, Any]) -> list[AlertSink]:
     ]
 
 
+OLD_AFTER = timedelta(days=7)
+DIGEST_LINES = 50
+LINE_MAX = 300  # a digest line; one alert may list a hundred sources
+
+
+def _kind(alert: Mapping[str, Any]) -> str:
+    return str(alert.get("key", "")).split(":", 1)[0]
+
+
+def _short(text: object, width: int = LINE_MAX) -> str:
+    flat = " ".join(str(text).split())
+    return flat if len(flat) <= width else flat[: width - 1] + "…"
+
+
+def _group(alert: Mapping[str, Any]) -> str:
+    """What a still-open alert is listed under: its kind and, for a key of three parts or more, the
+    part after it (``lane:lane-govinfo``, ``job-dead:discover``), so one failing lane's many alerts
+    are not the line another lane's alert disappears into."""
+    parts = str(alert.get("key", "")).split(":")
+    return ":".join(parts[:2]) if len(parts) > 2 else parts[0]
+
+
+def _severity(alert: Mapping[str, Any]) -> str:
+    """The alert's severity as the digest sorts it: "info", "warning", or "critical" for everything
+    else. A severity nobody knows ("CRITICAL", "error", NULL: some other writer's row) is read as
+    the worst, never as the least; its line shows the word the row holds."""
+    word = str(alert.get("severity") or "").strip().lower()
+    return word if word in (Severity.INFO.value, Severity.WARNING.value) else Severity.CRITICAL.value
+
+
+def _label(alert: Mapping[str, Any]) -> str:
+    word = str(alert.get("severity"))
+    return word if word in SEVERITY_RANK else f"severity {word!r}"
+
+
+def critical_lines(still: Sequence[Mapping[str, Any]], now: datetime) -> list[str]:
+    """A line of its own for every critical alert that is open and was not raised today, oldest first."""
+    return [
+        f"[{_label(a)}, open {age_days(a, now)} d] {a.get('key', '?')}: {_short(a.get('message', ''))}"
+        for a in sorted(still, key=lambda a: (-age_days(a, now), str(a.get("key", ""))))
+        if _severity(a) == Severity.CRITICAL.value
+    ]
+
+
+def still_open_lines(still: Sequence[Mapping[str, Any]], now: datetime) -> list[str]:
+    """One line for each group of alerts (not critical: :func:`critical_lines`) that are open and
+    were not raised today, with their age: the alerts the digest used to show once, on the day they
+    were raised (lane-govinfo's appeared on 2026-10-28 and never again, while the lane failed 1,442
+    times). The group with the oldest alert first; a group names its three oldest and its newest."""
+    groups: dict[str, list[Mapping[str, Any]]] = {}
+    for a in still:
+        if _severity(a) != Severity.CRITICAL.value:
+            groups.setdefault(_group(a), []).append(a)
+    lines: list[str] = []
+    for name, group in sorted(groups.items(), key=lambda kv: (-max(age_days(a, now) for a in kv[1]), kv[0])):
+        group.sort(key=lambda a: (-age_days(a, now), str(a.get("key", ""))))
+        oldest, newest = group[0], group[-1]
+        worst = max((str(a.get("severity", "")) for a in group), key=lambda v: SEVERITY_RANK.get(v, 1))
+        if len(group) == 1:
+            lines.append(
+                f"[{worst}, open {age_days(oldest, now)} d] {oldest.get('key', '?')}:"
+                f" {_short(oldest.get('message', ''))}"
+            )
+        else:
+            names = ", ".join(str(a.get("key", "?")) for a in group[:3])
+            if len(group) > 3:
+                names += f", …; newest {newest.get('key', '?')} ({age_days(newest, now)} d)"
+            lines.append(
+                f"[{worst}, open up to {age_days(oldest, now)} d] {len(group)} alerts of {name}: {names}"
+            )
+    return lines
+
+
 def digest_lines(
     alerts: Sequence[Mapping[str, Any]], now: datetime, *, since: timedelta = timedelta(days=1)
 ) -> tuple[str, list[str]]:
-    """(one-line summary, detail lines) of the alerts raised since ``now - since`` and still open."""
+    """(one-line summary, detail lines) of the open alerts: :func:`digest` with its two lists of
+    lines as one, those that must be read first."""
+    summary, must, rest = digest(alerts, now, since=since)
+    return summary, must + rest
+
+
+def digest(
+    alerts: Sequence[Mapping[str, Any]], now: datetime, *, since: timedelta = timedelta(days=1)
+) -> tuple[str, list[str], list[str]]:
+    """(one-line summary, the lines that must be read, the other lines) of the open alerts.
+
+    Must be read, and never cut by the command: every critical alert, new or old, each on a line of
+    its own with its key, and every alert whose acknowledgement ended (named as such every day
+    until it is resolved or acknowledged again, not only on the day it ended: a digest that did
+    not run that day must not be the end of it). The other lines: the alerts raised since
+    ``now - since``, then every other open one by group with its age (:func:`still_open_lines`).
+
+    An acknowledged alert (``wsp alerts ack``, while it holds: :func:`ack_state`) is in neither the
+    counts nor the lines, new or old; the summary says how many there are. A critical alert is
+    never acknowledged, and a severity nobody knows is read as critical (:func:`_severity`)."""
     cutoff = now - since
-    fresh: list[Mapping[str, Any]] = []
+    acked = 0
+    still: list[Mapping[str, Any]] = []
     for a in alerts:
-        try:
-            raised = datetime.fromisoformat(str(a["raised_at"]).replace("Z", "+00:00"))
-        except (KeyError, ValueError):
+        if a.get("resolved_at") is not None:
             continue
-        if raised >= cutoff and a.get("resolved_at") is None:
+        if ack_state(a, now) == "active":
+            acked += 1
+        else:
+            still.append(a)
+    fresh: list[Mapping[str, Any]] = []
+    older: list[Mapping[str, Any]] = []
+    for a in still:
+        raised = raised_at(a)
+        if raised is not None and raised >= cutoff:
             fresh.append(a)
-    by = {s: sum(1 for a in fresh if a["severity"] == s.value) for s in Severity}
-    still = [a for a in alerts if a.get("resolved_at") is None]
+        else:
+            older.append(a)  # a row without a readable date as well: it is open, so it is shown
+    by = {s: sum(1 for a in fresh if _severity(a) == s.value) for s in Severity}
     open_total = len(still)
     parts = [f"{n} {s.value}" for s, n in sorted(by.items(), key=lambda kv: -RANK[kv[0]]) if n]
     # The open total by kind: 133 of 193 were one burst of job-dead for one known cause, and the
     # bare total said nothing of the other 60 (2026-11-05 deep dive).
     kinds_open: dict[str, int] = {}
     for a in still:
-        kind = str(a.get("key", "")).split(":", 1)[0]
-        kinds_open[kind] = kinds_open.get(kind, 0) + 1
+        kinds_open[_kind(a)] = kinds_open.get(_kind(a), 0) + 1
     top = sorted(kinds_open.items(), key=lambda kv: (-kv[1], kv[0]))
     split = (
         " (" + ", ".join(f"{n} {k}" for k, n in top[:3]) + (", …" if len(top) > 3 else "") + ")"
         if open_total > GROUP_OVER and len(top) > 1
         else ""
     )
-    summary = (
-        f"{len(fresh)} new alert(s) in the last day ({', '.join(parts)}); {open_total} open in all{split}."
-        if fresh
-        else f"No new alerts in the last day; {open_total} open in all{split}."
+    # What a notification must not leave out, whatever day it was raised: an open critical, how
+    # much has been open for more than a week, an acknowledgement that no longer holds.
+    critical = [a for a in still if _severity(a) == Severity.CRITICAL.value]
+    aged = [a for a in still if age_days(a, now) >= OLD_AFTER.days]
+    ended = sorted(
+        (a for a in still if ack_state(a, now) in ("expired", "changed")), key=lambda a: str(a.get("key", ""))
     )
-    fresh.sort(key=lambda a: (-RANK[Severity(a["severity"])], str(a["key"])))
+    tail = ""
+    if critical:
+        tail += f"; {len(critical)} critical open (oldest {max(age_days(a, now) for a in critical)} d)"
+    if aged:
+        tail += (
+            f"; {len(aged)} open for {OLD_AFTER.days} days or more"
+            f" (oldest {max(age_days(a, now) for a in aged)} d)"
+        )
+    if ended:
+        tail += f"; {len(ended)} acknowledgement(s) ended"
+    if acked:
+        tail += f"; {acked} acknowledged"
+    totals = f"{open_total} open in all{split}{tail}."
+    summary = (
+        f"{len(fresh)} new alert(s) in the last day ({', '.join(parts)}); {totals}"
+        if fresh
+        else f"No new alerts in the last day; {totals}"
+    )
+    fresh.sort(key=lambda a: str(a.get("key", "")))
+    must = [
+        f"[{_label(a)}] {a.get('key', '?')}: {_short(a.get('message', ''))}"
+        for a in fresh
+        if _severity(a) == Severity.CRITICAL.value
+    ]
+    must.extend(critical_lines(older, now))
+    for a in ended:
+        why = "its date passed" if ack_state(a, now) == "expired" else "the alert changed or was raised again"
+        must.append(f"[ack ended: {why}] {a.get('key', '?')}: {_short(a.get('message', ''))}")
     # Many alerts of one kind (36 "dormant upstream" after a discovery pass) read as one line each
     # would bury the rest: more than GROUP_OVER of a kind become one line naming a few.
     kinds: dict[tuple[str, str], list[Mapping[str, Any]]] = {}
-    for a in fresh:
-        kinds.setdefault((str(a["severity"]), str(a["key"]).split(":", 1)[0]), []).append(a)
-    lines: list[str] = []
+    for a in sorted(fresh, key=lambda a: -SEVERITY_RANK.get(_severity(a), 1)):
+        if _severity(a) != Severity.CRITICAL.value:
+            kinds.setdefault((_severity(a), _kind(a)), []).append(a)
+    rest: list[str] = []
     for (sev, kind), group in kinds.items():
         if len(group) > GROUP_OVER:
-            names = ", ".join(str(a["key"]).split(":", 1)[-1] for a in group[:3])
-            lines.append(f"[{sev}] {len(group)} alerts of kind {kind}: {names}, …")
+            names = ", ".join(str(a.get("key", "?")).split(":", 1)[-1] for a in group[:3])
+            rest.append(f"[{sev}] {len(group)} alerts of kind {kind}: {names}, …")
         else:
-            lines.extend(f"[{sev}] {a['message']}" for a in group)
-    return summary, lines
+            rest.extend(f"[{sev}] {_short(a.get('message', ''))}" for a in group)
+    rest.extend(still_open_lines(older, now))
+    return summary, must, rest
+
+
+def _parse(value: object) -> datetime | None:
+    try:
+        when = datetime.fromisoformat(str(value).replace("Z", "+00:00")) if value else None
+    except ValueError:
+        return None
+    return when if when is None or when.tzinfo else when.replace(tzinfo=UTC)
 
 
 def cmd_alerts_digest(args: argparse.Namespace, out: TextIO) -> int:
@@ -206,7 +345,7 @@ def cmd_alerts_digest(args: argparse.Namespace, out: TextIO) -> int:
         finally:
             store.close()
     now = datetime.now(UTC)
-    summary, lines = digest_lines(rows, now)
+    summary, must, rest = digest(rows, now)
     trawl = ""
     path = summary_path(cfg)
     if path.is_file():
@@ -220,8 +359,12 @@ def cmd_alerts_digest(args: argparse.Namespace, out: TextIO) -> int:
     out.write(summary + "\n")
     if trawl:
         out.write(trawl + "\n")
-    for line in lines[:50]:
+    # Every line that must be read, however many; the others up to DIGEST_LINES lines in all.
+    shown = rest[: max(0, DIGEST_LINES - len(must))]
+    for line in (*must, *shown):
         out.write(f"  {line}\n")
+    if len(shown) < len(rest):  # never cut without a word
+        out.write(f"  … and {len(rest) - len(shown)} more line(s): `wsp alerts list`\n")
     if args.notify:
         body = summary + (f"\n{trawl}" if trawl else "") + "\nDetails: wsp://system or `wsp alerts digest`."
         show_toast("Whisipedia: morning report", body)
@@ -285,11 +428,7 @@ def cmd_alerts_resolve(args: argparse.Namespace, out: TextIO) -> int:
 
 def raised_at(alert: Mapping[str, Any]) -> datetime | None:
     """When the alert was raised, or None for a row without a readable date."""
-    try:
-        when = datetime.fromisoformat(str(alert["raised_at"]).replace("Z", "+00:00"))
-    except (KeyError, ValueError):
-        return None
-    return when if when.tzinfo else when.replace(tzinfo=UTC)
+    return _parse(alert.get("raised_at"))
 
 
 def age_days(alert: Mapping[str, Any], now: datetime) -> int:

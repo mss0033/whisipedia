@@ -15,6 +15,7 @@ import subprocess
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import closing
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path
 from typing import Any, TextIO, cast
@@ -95,6 +96,41 @@ def _free(path: Path) -> tuple[int, int] | None:
     except OSError:
         return None
     return du.free, du.total
+
+
+def alert_standing(alerts: Sequence[Mapping[str, Any]], now: datetime) -> tuple[Level, str]:
+    """What the open alerts mean for ``wsp doctor``: FAIL with any critical one, WARN with any
+    warning the owner has not acknowledged, else OK. So the report is OK when nothing new is wrong:
+    what the owner set aside until a date (``wsp alerts ack``) and what is only information are
+    counted in the text and do not set the level. An acknowledgement that ended (its date, another
+    text, a higher severity) counts again, and a critical alert cannot be acknowledged at all
+    (:func:`wsp_orchestrator.alerts.ack_state`). An alert of a severity nobody knows counts as critical."""
+    from wsp_cli.notify import age_days
+    from wsp_orchestrator.alerts import ack_state
+
+    if not alerts:
+        return Level.OK, "no open alerts"
+    acked = [a for a in alerts if ack_state(a, now) == "active"]
+    live = [a for a in alerts if ack_state(a, now) != "active"]
+    by: dict[str, int] = {}
+    for a in live:
+        # A severity nobody knows ("CRITICAL", "error", NULL) is read as the worst, not the least.
+        word = str(a.get("severity") or "").strip().lower()
+        severity = word if word in ("info", "warning") else "critical"
+        by[severity] = by.get(severity, 0) + 1
+    level = Level.FAIL if by.get("critical") else Level.WARN if by.get("warning") else Level.OK
+    parts = [", ".join(f"{n} {s}" for s, n in sorted(by.items())) or "nothing new"]
+    if acked:
+        parts.append(f"{len(acked)} acknowledged")
+    old = sorted((a for a in live if age_days(a, now) >= 7), key=lambda a: -age_days(a, now))
+    if old:
+        names = ", ".join(f"{a.get('key', '?')} {age_days(a, now)} d" for a in old[:3])
+        parts.append(f"open 7 days or more: {len(old)} (oldest {names})")
+    return level, "; ".join(parts)
+
+
+def _one_line(text: str) -> str:
+    return " ".join(text.split())[:80]
 
 
 class Doctor:
@@ -230,17 +266,39 @@ class Doctor:
         return Check("par2", "par2 (parity)", Level.OK, f"{found}; scope {scope}")
 
     def services(self) -> Check:
+        """Every unit is running, or, for a service a timer starts, is in order between its runs:
+        its timer is running and its last run did not fail. Such a service is ``inactive`` most of
+        the day by nature, and that used to make this check WARN every day with nothing wrong."""
         states: list[str] = []
         level = Level.OK
-        for unit in UNITS:
-            if unit.endswith("index.service"):
-                continue
+        for unit in UNITS:  # the nightly index build too: it was left out, being inactive by day
+            name = unit.removeprefix("whisipedia-")
+            timer = unit.removesuffix(".service") + ".timer"
             code, msg = self.run(["is-active", unit])
             if code == 127:
                 return Check("services", "Services", Level.WARN, "systemctl not available")
-            states.append(f"{unit.removeprefix('whisipedia-')}={msg or 'unknown'}")
-            if msg not in ("active", "activating"):
+            if msg in ("active", "activating"):
+                states.append(f"{name}={msg}")
+            elif unit.endswith(".service") and timer in UNITS and msg == "inactive":
+                _, timer_state = self.run(["is-active", timer])
+                code, shown = self.run(["show", unit, "-p", "LoadState", "-p", "Result"])
+                props = dict(line.split("=", 1) for line in shown.splitlines() if "=" in line)
+                if timer_state != "active":
+                    level = Level.WARN
+                    states.append(f"{name}=inactive, its timer {timer_state or 'unknown'}")
+                elif code != 0 or props.get("LoadState") != "loaded":
+                    # systemd answers Result=success for a unit that does not exist: a service that
+                    # was deleted or masked under a timer still running must not read "timer ok".
+                    level = Level.WARN
+                    states.append(f"{name}=not loaded ({props.get('LoadState') or _one_line(shown) or code})")
+                elif props.get("Result") != "success":
+                    level = Level.WARN
+                    states.append(f"{name}=last run {props.get('Result') or 'unknown'}")
+                else:
+                    states.append(f"{name}=timer ok")
+            else:  # failed, or stopped with nothing to start it
                 level = Level.WARN
+                states.append(f"{name}={msg or 'unknown'}")
         return Check("services", "Services", level, ", ".join(states))
 
     def key(self) -> Check:
@@ -287,13 +345,11 @@ class Doctor:
                 "orchestrator", "Orchestrator state", Level.WARN, "no state DB yet (daemon never ran)"
             )
         with closing(sqlite3.connect(f"file:{state}?mode=ro", uri=True)) as db:
-            alerts = db.execute(
-                "SELECT severity, COUNT(*) FROM alerts WHERE resolved_at IS NULL GROUP BY severity"
-            ).fetchall()
+            db.row_factory = sqlite3.Row
+            # Every column, by name: a database from before acknowledgements has none of theirs.
+            alerts = [dict(r) for r in db.execute("SELECT * FROM alerts WHERE resolved_at IS NULL")]
             jobs = db.execute("SELECT COUNT(*) FROM jobs WHERE status IN ('pending','running')").fetchone()[0]
-        by = {str(s): int(n) for s, n in alerts}
-        level = Level.FAIL if by.get("critical") else Level.WARN if by else Level.OK
-        summary = ", ".join(f"{n} {s}" for s, n in sorted(by.items())) or "no open alerts"
+        level, summary = alert_standing(alerts, datetime.now(UTC))
         return Check("orchestrator", "Orchestrator state", level, f"{summary}; {jobs} queued job(s)")
 
     def integrity(self) -> Check:

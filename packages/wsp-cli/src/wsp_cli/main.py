@@ -481,7 +481,7 @@ def build_parser(argv: Sequence[str] | None = None) -> argparse.ArgumentParser:
     s = add(
         "digest",
         _alerts_digest,
-        "Alerts raised in the last day; --notify shows a Windows notification.",
+        "New alerts, and what is still open by kind and age; --notify shows a Windows notification.",
         al_sub,
     )
     s.add_argument("--notify", action="store_true", help="also show it as a Windows notification")
