@@ -87,6 +87,7 @@ def test_document_json_points_at_the_original(setup: tuple[httpx.Client, Path]) 
         "inline": True,
         "preview_url": url("cp1", "/preview"),
         "archive_url": None,
+        "tiles_url": None,  # a map sheet's deep zoom (test_api_tiles.py); this is a book
     }
     tif = c.get(f"/v1/documents/{quote(make_doc_id(SOURCE, 'map'), safe='')}").json()["original"]
     assert tif["preview_url"] == url("map", "/preview")

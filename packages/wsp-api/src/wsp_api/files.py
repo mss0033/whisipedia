@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import logging
 import os
 import tempfile
 import threading
+import time
 import zipfile
+from collections import OrderedDict
 from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import IO, TYPE_CHECKING, Annotated, Any, cast
@@ -32,7 +33,9 @@ from wsp_api.originals import (
     display_name,
     stored_file,
 )
+from wsp_api.pdfiumlock import PDFIUM
 from wsp_api.schemas import ArchiveListing, ArchiveView
+from wsp_api.tileroutes import add_tile_routes, file_key
 from wsp_api.views import Library, parse_doc
 from wsp_core.model import DocRecord
 
@@ -52,6 +55,8 @@ MAX_TRANSFERS = 8  # concurrent originals: a stalled NAS read holds a thread of 
 # (an OpenStax page's Download, 2026-10-21 audit).
 TRANSFER_WAIT = 120.0
 MEMBER_CHUNK = 1024 * 1024  # an archive member is inflated and sent this much at a time
+PREVIEW_FAILED_TTL = 60.0  # seconds a preview that could not be made is not tried again
+PREVIEW_FAILED_KEPT = 256
 LISTING_TIMEOUT = 60.0  # a 200,000-member directory is ~20 MB read from the NAS
 
 MemberPath = Annotated[str, Query(min_length=1, max_length=4096, description="The member's `path`.")]
@@ -195,20 +200,57 @@ def files_router(lib: Library) -> APIRouter:
     async def preview(doc_id: DocIdSegment) -> FileResponse:
         """A JPEG of a scanned map or image, at most 2000 pixels on its long side (cached)."""
 
-        def find() -> tuple[Path, Path]:
+        def find() -> tuple[Path, str]:
             _doc, path = locate(doc_id)
             if path.suffix.lower() not in PREVIEWABLE:
                 raise ApiError(404, "no_preview", "only images and map scans have a preview")
-            st = path.stat()
-            key = hashlib.sha256(f"{path}|{st.st_size}|{st.st_mtime_ns}".encode()).hexdigest()[:32]
-            return path, preview_dir() / f"{key}.jpg"
+            return path, file_key(path, path.stat())
 
-        src, out = await lib.nas.run(find)
-        if not out.is_file():  # a cached preview never waits behind a render
-            await previews.run(lambda: out if out.is_file() else _render_preview(src, out))
+        out = await preview_of(*await lib.nas.run(find))
         return FileResponse(
             out, media_type="image/jpeg", headers={"Cache-Control": "private, max-age=604800"}
         )
+
+    # A preview being made, by file key: the six tiles a browser asks for at once when a sheet is
+    # opened cold are one render, not six (five of which the short queue would refuse). And one that
+    # could not be made is not tried again for a minute: each try is a whole-sheet render.
+    making: dict[str, asyncio.Task[Path]] = {}
+    failed: OrderedDict[str, tuple[float, str]] = OrderedDict()
+
+    async def make_preview(src: Path, out: Path, key: str) -> Path:
+        try:
+            return await previews.run(lambda: out if out.is_file() else _render_preview(src, out))
+        except ApiError as exc:
+            if exc.code == "no_preview":
+                failed[key] = (time.monotonic() + PREVIEW_FAILED_TTL, exc.message)
+                while len(failed) > PREVIEW_FAILED_KEPT:
+                    failed.popitem(last=False)
+            raise
+
+    def made(key: str, task: asyncio.Task[Path]) -> None:
+        making.pop(key, None)
+        if not task.cancelled():
+            task.exception()  # looked at here: every reader who asked may have left
+
+    async def preview_of(src: Path, key: str) -> Path:
+        """The cached preview of the stored file ``src`` (whose :func:`file_key` is ``key``), made
+        now if it is not there yet."""
+        out = preview_dir() / f"{key}.jpg"
+        if out.is_file():  # a cached preview never waits behind a render
+            return out
+        bad = failed.get(key)
+        if bad is not None:
+            if time.monotonic() < bad[0]:
+                raise ApiError(404, "no_preview", bad[1])
+            del failed[key]
+        task = making.get(key)
+        if task is None:
+            task = asyncio.ensure_future(make_preview(src, out, key))
+            making[key] = task
+            task.add_done_callback(lambda t: made(key, t))
+        return await asyncio.shield(task)
+
+    add_tile_routes(r, lib, locate, preview_of)
 
     listings = archive.Listings()
     # A metadata XML file is parsed whole (gNATSGO's is 7 MB): one at a time, like previews.
@@ -369,17 +411,18 @@ def _pdf_first_page(src: Path) -> Image.Image:
     """Page 1 rendered so its long side is :data:`PREVIEW_SIZE` (a USGS map sheet is one page)."""
     import pypdfium2 as pdfium
 
-    try:
-        pdf = pdfium.PdfDocument(src)
-    except pdfium.PdfiumError as exc:
-        raise ValueError(f"unreadable PDF: {exc}") from exc
-    try:
-        if len(pdf) == 0:
-            raise ValueError("the PDF has no pages")
-        page = pdf[0]
-        width, height = page.get_size()  # points
-        scale = min(PREVIEW_SIZE / max(width, height, 1.0), 4.0)
-        bitmap = page.render(scale=scale)  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
-        return cast("Image.Image", bitmap.to_pil())  # pyright: ignore[reportUnknownMemberType]
-    finally:
-        pdf.close()
+    with PDFIUM:  # pdfium runs in one thread at a time (wsp_api.tilerender)
+        try:
+            pdf = pdfium.PdfDocument(src)
+        except pdfium.PdfiumError as exc:
+            raise ValueError(f"unreadable PDF: {exc}") from exc
+        try:
+            if len(pdf) == 0:
+                raise ValueError("the PDF has no pages")
+            page = pdf[0]
+            width, height = page.get_size()  # points
+            scale = min(PREVIEW_SIZE / max(width, height, 1.0), 4.0)
+            bitmap = page.render(scale=scale)  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
+            return cast("Image.Image", bitmap.to_pil())  # pyright: ignore[reportUnknownMemberType]
+        finally:
+            pdf.close()

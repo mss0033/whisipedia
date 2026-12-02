@@ -1557,6 +1557,211 @@
         }
       }
     },
+    "/v1/files/{doc_id}/tiles.json": {
+      "get": {
+        "tags": [
+          "documents"
+        ],
+        "summary": "Tile Pyramid",
+        "description": "The tile pyramid of a stored map sheet (a one-page PDF of a maps source): level\n``levels - 1`` is ``width`` by ``height`` pixels, each level below half of it, level 0 one\ntile. 404 ``no_tiles`` for any other file.",
+        "operationId": "tile_pyramid_v1_files__doc_id__tiles_json_get",
+        "parameters": [
+          {
+            "name": "doc_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "description": "`wsp:<source_id>/<native_id>`, percent-encoded as one segment.",
+              "title": "Doc Id"
+            },
+            "description": "`wsp:<source_id>/<native_id>`, percent-encoded as one segment."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TilePyramid"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "internal_error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "bad_request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "not_found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "invalid_request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/files/{doc_id}/tiles/{z}/{x}/{y}.jpg": {
+      "get": {
+        "tags": [
+          "documents"
+        ],
+        "summary": "Tile",
+        "description": "One tile of a map sheet's pyramid: a JPEG of at most 512 by 512 pixels (the last column and\nrow are narrower). 404 ``no_tile`` outside the pyramid; 503 with ``Retry-After`` when too\nmany tiles are waiting to be made.",
+        "operationId": "tile_v1_files__doc_id__tiles__z___x___y__jpg_get",
+        "parameters": [
+          {
+            "name": "doc_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "description": "`wsp:<source_id>/<native_id>`, percent-encoded as one segment.",
+              "title": "Doc Id"
+            },
+            "description": "`wsp:<source_id>/<native_id>`, percent-encoded as one segment."
+          },
+          {
+            "name": "z",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[0-9]$",
+              "description": "Level: 0 is the whole sheet in one tile.",
+              "title": "Z"
+            },
+            "description": "Level: 0 is the whole sheet in one tile."
+          },
+          {
+            "name": "x",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^(0|[1-9][0-9]?)$",
+              "description": "Tile column or row.",
+              "title": "X"
+            },
+            "description": "Tile column or row."
+          },
+          {
+            "name": "y",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^(0|[1-9][0-9]?)$",
+              "description": "Tile column or row.",
+              "title": "Y"
+            },
+            "description": "Tile column or row."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The tile.",
+            "content": {
+              "image/jpeg": {}
+            }
+          },
+          "500": {
+            "description": "internal_error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "304": {
+            "description": "The browser's copy (`If-None-Match`) is current."
+          },
+          "400": {
+            "description": "bad_request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "not_found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "invalid_request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/files/{doc_id}/archive": {
       "get": {
         "tags": [
@@ -6516,6 +6721,18 @@
             ],
             "title": "Archive Url",
             "description": "For a zip archive: its contents, listed without unpacking it (`/v1/files/{doc_id}/archive`)."
+          },
+          "tiles_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Tiles Url",
+            "description": "For a map sheet: its tile pyramid, for zooming into its detail (`/v1/files/{doc_id}/tiles.json`). It answers 404 `no_tiles` when the file turns out not to be a one-page sheet."
           }
         },
         "type": "object",
@@ -6525,7 +6742,8 @@
           "media_type",
           "inline",
           "preview_url",
-          "archive_url"
+          "archive_url",
+          "tiles_url"
         ],
         "title": "OriginalFile",
         "description": "The stored file a collection document was refined from (a PDF, a scanned map, an archive)."
@@ -8514,6 +8732,49 @@
           "ops"
         ],
         "title": "SystemStatus"
+      },
+      "TilePyramid": {
+        "properties": {
+          "width": {
+            "type": "integer",
+            "title": "Width",
+            "description": "Pixels of the largest level."
+          },
+          "height": {
+            "type": "integer",
+            "title": "Height"
+          },
+          "tile_size": {
+            "type": "integer",
+            "title": "Tile Size"
+          },
+          "levels": {
+            "type": "integer",
+            "title": "Levels",
+            "description": "Levels are numbered 0 to `levels - 1`."
+          },
+          "dpi": {
+            "type": "number",
+            "title": "Dpi",
+            "description": "Pixels an inch of the sheet at the largest level."
+          },
+          "url_template": {
+            "type": "string",
+            "title": "Url Template",
+            "description": "A tile's address: put the level, column and row in place of `{z}`, `{x}`, `{y}`."
+          }
+        },
+        "type": "object",
+        "required": [
+          "width",
+          "height",
+          "tile_size",
+          "levels",
+          "dpi",
+          "url_template"
+        ],
+        "title": "TilePyramid",
+        "description": "A map sheet as tiles. Level `levels - 1` is the sheet at `width` by `height` pixels; each\nlevel below is half the one above, rounded up; level 0 fits one tile. Tile `x`, `y` of a level\ncovers the pixels from `x * tile_size`, `y * tile_size`; the last column and row are narrower."
       },
       "Tileset": {
         "properties": {

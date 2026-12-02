@@ -580,6 +580,8 @@ export interface OriginalFile {
   preview_url: string | null;
   /** For a zip archive: its contents, listed without unpacking it (`/v1/files/{doc_id}/archive`). */
   archive_url: string | null;
+  /** For a map sheet: its tile pyramid, for zooming into its detail (`/v1/files/{doc_id}/tiles.json`). It answers 404 `no_tiles` when the file turns out not to be a one-page sheet. */
+  tiles_url: string | null;
 }
 
 /** Another copy of the same work in the library, and why a reader might prefer it. */
@@ -968,6 +970,24 @@ export interface SystemStatus {
   ops: OpsStatus | null;
 }
 
+/**
+ * A map sheet as tiles. Level `levels - 1` is the sheet at `width` by `height` pixels; each
+ * level below is half the one above, rounded up; level 0 fits one tile. Tile `x`, `y` of a level
+ * covers the pixels from `x * tile_size`, `y * tile_size`; the last column and row are narrower.
+ */
+export interface TilePyramid {
+  /** Pixels of the largest level. */
+  width: number;
+  height: number;
+  tile_size: number;
+  /** Levels are numbered 0 to `levels - 1`. */
+  levels: number;
+  /** Pixels an inch of the sheet at the largest level. */
+  dpi: number;
+  /** A tile's address: put the level, column and row in place of `{z}`, `{x}`, `{y}`. */
+  url_template: string;
+}
+
 export interface Tileset {
   /** `basemap`, `terrain`, `imagery`, ... */
   id: string;
@@ -1303,6 +1323,32 @@ export interface Routes {
     query: Record<string, never>;
     body: null;
     response: null;
+  };
+  /** Tile Pyramid */
+  'GET /v1/files/{doc_id}/tiles.json': {
+    path: {
+      /** `wsp:<source_id>/<native_id>`, percent-encoded as one segment. */
+      doc_id: string;
+    };
+    query: Record<string, never>;
+    body: null;
+    response: TilePyramid;
+  };
+  /** Tile */
+  'GET /v1/files/{doc_id}/tiles/{z}/{x}/{y}.jpg': {
+    path: {
+      /** `wsp:<source_id>/<native_id>`, percent-encoded as one segment. */
+      doc_id: string;
+      /** Level: 0 is the whole sheet in one tile. */
+      z: string;
+      /** Tile column or row. */
+      x: string;
+      /** Tile column or row. */
+      y: string;
+    };
+    query: Record<string, never>;
+    body: null;
+    response: unknown;
   };
   /** Archive Listing */
   'GET /v1/files/{doc_id}/archive': {

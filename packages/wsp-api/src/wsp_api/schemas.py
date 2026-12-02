@@ -217,6 +217,27 @@ class OriginalFile(_Wire):
         description="For a zip archive: its contents, listed without unpacking it "
         "(`/v1/files/{doc_id}/archive`).",
     )
+    tiles_url: str | None = Field(
+        default=None,
+        description="For a map sheet: its tile pyramid, for zooming into its detail "
+        "(`/v1/files/{doc_id}/tiles.json`). It answers 404 `no_tiles` when the file turns out not "
+        "to be a one-page sheet.",
+    )
+
+
+class TilePyramid(_Wire):
+    """A map sheet as tiles. Level `levels - 1` is the sheet at `width` by `height` pixels; each
+    level below is half the one above, rounded up; level 0 fits one tile. Tile `x`, `y` of a level
+    covers the pixels from `x * tile_size`, `y * tile_size`; the last column and row are narrower."""
+
+    width: int = Field(description="Pixels of the largest level.")
+    height: int
+    tile_size: int
+    levels: int = Field(description="Levels are numbered 0 to `levels - 1`.")
+    dpi: float = Field(description="Pixels an inch of the sheet at the largest level.")
+    url_template: str = Field(
+        description="A tile's address: put the level, column and row in place of `{z}`, `{x}`, `{y}`."
+    )
 
 
 class ArchiveMember(_Wire):

@@ -181,7 +181,7 @@ def document(
         has_history=has_history,
         currency=currency_of(doc.meta),
         banner=dated_banner(banner_for(doc.meta), doc.timestamp or edition_time(doc.revision)),
-        original=original_of(doc),
+        original=original_of(doc, DocKind.OTHER if spec is None else sites.kind_of(spec)),
         section=section,
         parts=parts,
         text_layout=sites.text_layout_of(spec),

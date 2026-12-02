@@ -8,6 +8,8 @@ the reader also wants the file itself: a map is a picture, a handbook has figure
 * ``GET /v1/files/{doc_id}/preview``: a JPEG of a scanned map or image (browsers cannot show a GeoTIFF)
   or of a PDF's first page (a USGS map sheet), at most :data:`PREVIEW_SIZE` pixels on its long side,
   cached on local disk.
+* ``GET /v1/files/{doc_id}/tiles.json`` and ``/tiles/{z}/{x}/{y}.jpg``: a map sheet as a pyramid of
+  tiles, so its small print can be read (:mod:`wsp_api.tileroutes`).
 * ``GET /v1/files/{doc_id}/archive`` (``/view``, ``/member``): what a zip archive holds, a text or
   metadata file in it, one file of it (:mod:`wsp_api.archive`; 2026-11-05, the gNATSGO archive).
 
@@ -21,7 +23,7 @@ import re
 from pathlib import PurePosixPath
 from urllib.parse import quote
 
-from wsp_api.schemas import OriginalFile
+from wsp_api.schemas import DocKind, OriginalFile
 from wsp_core.model import DocRecord
 
 FILES_PREFIX = "/v1/files/"
@@ -55,6 +57,11 @@ MEDIA_TYPES: dict[str, str] = {
 INLINE = frozenset({".pdf", ".jpg", ".jpeg", ".png"})  # what a browser shows safely itself
 PREVIEWABLE = frozenset({".pdf", ".tif", ".tiff", ".jpg", ".jpeg", ".png"})  # a PDF: its first page
 ARCHIVES = frozenset({".zip"})  # browsable without unpacking (wsp_api.archive)
+# A PDF in a maps source is a map sheet when it carries almost no text of its own: a scanned USGS
+# sheet has only the library's catalog line (about 180 characters), a NOAA Coast Pilot in the same
+# kind of source two million (measured 2026-10-14). The Navigator draws the same line
+# (MAP_SHEET_MAX_TEXT in navigator/src/pages/document.ts).
+MAP_SHEET_MAX_TEXT = 2000
 
 
 def stored_file(doc: DocRecord) -> tuple[str, str] | None:
@@ -84,8 +91,22 @@ def display_name(stored: str) -> str:
     return f"{stem}{ext}" if stem else stored
 
 
-def original_of(doc: DocRecord) -> OriginalFile | None:
-    """How a client reaches the stored original (the document JSON's ``original``)."""
+def is_map_sheet(doc: DocRecord, kind: DocKind) -> bool:
+    """A stored PDF that is a map sheet by what the catalog knows: it may have deep-zoom tiles
+    (:mod:`wsp_api.tileroutes`). Whether it is one page is known only when the file is opened: the
+    tile routes answer 404 ``no_tiles`` for one that is not."""
+    where = stored_file(doc)
+    return (
+        where is not None
+        and PurePosixPath(where[1]).suffix.lower() == ".pdf"
+        and kind is DocKind.MAPS
+        and len(doc.text or "") <= MAP_SHEET_MAX_TEXT
+    )
+
+
+def original_of(doc: DocRecord, kind: DocKind = DocKind.OTHER) -> OriginalFile | None:
+    """How a client reaches the stored original (the document JSON's ``original``). ``kind``: what
+    kind of source the document is from (a maps source's sheets have tiles)."""
     where = stored_file(doc)
     if where is None:
         return None
@@ -98,6 +119,7 @@ def original_of(doc: DocRecord) -> OriginalFile | None:
         inline=suffix in INLINE,
         preview_url=f"{url}/preview" if suffix in PREVIEWABLE else None,
         archive_url=f"{url}/archive" if suffix in ARCHIVES else None,
+        tiles_url=f"{url}/tiles.json" if is_map_sheet(doc, kind) else None,
     )
 
 

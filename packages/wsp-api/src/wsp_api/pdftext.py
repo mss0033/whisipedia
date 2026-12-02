@@ -13,6 +13,8 @@ import re
 import time
 from collections.abc import Callable
 
+from wsp_api.pdfiumlock import PDFIUM
+
 # pdfium writes U+FFFE for a hyphen that breaks a word at a line's end ("fol\ufffe\r\nlowing"): joined.
 _LINE_HYPHEN = re.compile("\ufffe[ \t]*(?:\r?\n)?")
 PAGES_PER_OPEN = 10
@@ -30,30 +32,39 @@ def pdf_text(
     """The text of ``data``'s first ``max_pages`` pages, a form feed between pages ("" if unreadable)."""
     import pypdfium2 as pdfium
 
-    try:
-        pdf = pdfium.PdfDocument(data)
-    except pdfium.PdfiumError:
-        return ""
+    # The lock is taken page by page, not for the whole read: a 400-page file takes up to a minute,
+    # and a map preview must not wait behind all of it. Between two pages nothing of pdfium runs here.
+    with PDFIUM:
+        try:
+            pdf = pdfium.PdfDocument(data)
+        except pdfium.PdfiumError:
+            return ""
+        try:
+            pages = min(len(pdf), max_pages)
+        except BaseException:
+            pdf.close()
+            raise
     out: list[str] = []
     try:
-        pages = min(len(pdf), max_pages)
         started = clock()
         for i in range(pages):
             if clock() - started > seconds:
                 out.append(f"[Pages {i + 1}-{pages} were not read here: download the file to read them.]")
                 break
-            if i and i % PAGES_PER_OPEN == 0:
-                pdf.close()
-                pdf = pdfium.PdfDocument(data)
-            page = pdf[i]
-            try:
-                textpage = page.get_textpage()
-                out.append(textpage.get_text_range())
-                textpage.close()
-            finally:
-                page.close()
+            with PDFIUM:
+                if i and i % PAGES_PER_OPEN == 0:
+                    pdf.close()
+                    pdf = pdfium.PdfDocument(data)
+                page = pdf[i]
+                try:
+                    textpage = page.get_textpage()
+                    out.append(textpage.get_text_range())
+                    textpage.close()
+                finally:
+                    page.close()
     finally:
-        pdf.close()
+        with PDFIUM:
+            pdf.close()
     return clean("\f".join(out))
 
 
