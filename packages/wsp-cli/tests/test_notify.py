@@ -317,6 +317,7 @@ def _acked(alert: dict[str, Any], *, days_ago: float = 1, until_days: float = 30
         "acked_until": (NOW + timedelta(days=until_days)).strftime(stamp),
         "ack_note": "known",
         "ack_message": alert["message"],
+        "ack_raised_at": alert["raised_at"],
         "ack_severity": alert["severity"],
     }
 

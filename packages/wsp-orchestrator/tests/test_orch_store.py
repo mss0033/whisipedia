@@ -159,7 +159,14 @@ def test_the_ack_columns_are_added_once_to_an_old_database(tmp_path: Path) -> No
     for _ in range(2):  # the second open finds them and adds nothing
         store = StateStore(path, check_local=False)
         columns = [str(r[1]) for r in store.query("PRAGMA table_info(alerts)")]
-        assert columns[6:] == ["acked_until", "ack_note", "ack_message", "ack_severity", "acked_at"]
+        assert columns[6:] == [
+            "acked_until",
+            "ack_note",
+            "ack_message",
+            "ack_severity",
+            "acked_at",
+            "ack_raised_at",
+        ]
         [row] = store.open_alerts()
         assert (row["key"], row["message"], row["acked_until"]) == ("trawl:frus", "timeout", None)
         assert store.query("SELECT value FROM meta WHERE key='schema_version'")[0][0] == version
@@ -246,6 +253,7 @@ def test_an_acknowledgement_holds_only_for_the_alert_that_was_acknowledged(tmp_p
         "ack_severity": "warning",
         "acked_at": "2026-10-31T00:00:00.000000Z",
         "raised_at": "2026-10-20T00:00:00.000000Z",
+        "ack_raised_at": "2026-10-20T00:00:00.000000Z",
     }
     assert ack_state({**odd, "acked_until": "2026-12-01T00:00:00.000000Z"}, t0) == "active"
     # No acknowledgement runs past 90 days, whoever wrote the row: not by a far date, not without
@@ -268,6 +276,49 @@ def test_an_acknowledgement_holds_only_for_the_alert_that_was_acknowledged(tmp_p
         ack_state({**odd, "acked_until": "2026-12-01T00:00:00.000000Z", "ack_message": None}, t0) == "changed"
     )
     assert ack_state({"severity": "warning", "message": "m"}, t0) == "none", "a row without the columns"
+    # Raised again is known without comparing two readings of the clock: an earlier raised_at than
+    # the one acknowledged, or none stored, is another raise all the same.
+    for was in ("2026-10-21T00:00:00.000000Z", None):
+        assert (
+            ack_state({**odd, "acked_until": "2026-12-01T00:00:00.000000Z", "ack_raised_at": was}, t0)
+            == "changed"
+        )
+    store.close()
+
+
+def test_an_acknowledgement_does_not_cover_a_raise_the_clock_dates_before_it(tmp_path: Path) -> None:
+    """This machine's clock runs fast and is stepped back. An alert acknowledged at 01:05 by the fast
+    clock, then resolved and raised again at 01:02 by the corrected one, carried a ``raised_at``
+    earlier than its ``acked_at`` and read "acknowledged" for the 30 days: a problem that came back
+    came back silent. The same for a raise in the very instant of the acknowledgement."""
+    from wsp_orchestrator.alerts import ack_state
+
+    store = StateStore(tmp_path / "state.sqlite3", check_local=False)
+    t0 = datetime(2026, 11, 28, tzinfo=UTC)
+
+    def state(key: str) -> str:
+        [r] = store.query("SELECT * FROM alerts WHERE key=?", (key,))
+        return ack_state(dict(r), t0 + timedelta(days=1))
+
+    for key in ("unit-failed:a", "unit-failed:b"):
+        assert store.open_alert(key, "warning", f"{key} failed", {}, t0)
+    fast = t0 + timedelta(minutes=65)  # five minutes ahead of the time
+    until = fast + timedelta(days=30)
+    assert store.ack_alerts(key=None, prefix="unit-failed:", until=until, note="known", now=fast)
+    assert [state("unit-failed:a"), state("unit-failed:b")] == ["active", "active"]
+    back = t0 + timedelta(minutes=62)  # the clock was set right; this is after the acknowledgement
+    assert store.resolve_alert("unit-failed:a", back)
+    assert store.open_alert("unit-failed:a", "warning", "unit-failed:a failed", {}, back)
+    assert state("unit-failed:a") == "changed"
+    assert store.resolve_alert("unit-failed:b", fast)
+    assert store.open_alert("unit-failed:b", "warning", "unit-failed:b failed", {}, fast)
+    assert state("unit-failed:b") == "changed"
+    # Acknowledged again as it stands now, it is set aside again; taken off, nothing of it is left.
+    assert store.ack_alerts(key="unit-failed:a", prefix=None, until=until, note="again", now=fast)
+    assert state("unit-failed:a") == "active"
+    assert store.unack_alerts(key="unit-failed:a", prefix=None) == ["unit-failed:a"]
+    [row] = store.query("SELECT * FROM alerts WHERE key='unit-failed:a'")
+    assert [row[c] for c in ("acked_until", "acked_at", "ack_raised_at", "ack_message")] == [None] * 4
     store.close()
 
 

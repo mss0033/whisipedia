@@ -238,6 +238,7 @@ ALERT_ACK_COLUMNS = (
     ("ack_message", "TEXT"),  # what the alert said when it was acknowledged
     ("ack_severity", "TEXT"),  # ...and how severe it was
     ("acked_at", "TEXT"),  # when: an acknowledgement never runs longer than ALERT_ACK_MAX from then
+    ("ack_raised_at", "TEXT"),  # ...and the raised_at it had: another one is the alert raised again
 )
 ALERT_ACK_MAX = timedelta(days=90)  # an acknowledgement is not a mute: it comes back to be looked at
 
@@ -245,7 +246,7 @@ ALERT_ACK_MAX = timedelta(days=90)  # an acknowledgement is not a mute: it comes
 def migrate_alert_acks(c: sqlite3.Connection) -> None:
     """Idempotent: the acknowledgement columns of ``alerts``. No schema version goes with them: older
     code refuses a newer version, and lanes run the code they started with; every reader and writer
-    of ``alerts`` names its columns, so the old code is not disturbed by four it does not know."""
+    of ``alerts`` names its columns, so the old code is not disturbed by columns it does not know."""
     have = {str(r[1]) for r in c.execute("PRAGMA table_info(alerts)")}
     for name, decl in ALERT_ACK_COLUMNS:
         if name not in have:
@@ -645,8 +646,10 @@ class StateStore:
 
         What is acknowledged is the alert as it reads now: its text and its severity are stored beside
         the date, and :func:`wsp_orchestrator.alerts.acknowledged` holds only while both are the same
-        and the alert has not been raised since. So the acknowledgement ends by itself when the alert
-        says something else, weighs more, or is resolved and comes back.
+        and the alert has not been raised since (its ``raised_at`` is stored too: a raise is known by
+        the stamp being another one, not by comparing two readings of a clock that is stepped back).
+        So the acknowledgement ends by itself when the alert says something else, weighs more, or is
+        resolved and comes back.
         A critical alert is never acknowledged: it is to be resolved. Nor is anything acknowledged for
         longer than :data:`ALERT_ACK_MAX` from ``now``, whoever calls."""
         chosen = alert_selection(key, prefix)
@@ -665,7 +668,8 @@ class StateStore:
             ]
             c.execute(
                 "UPDATE alerts SET acked_until=:until, ack_note=:note, ack_message=message,"
-                " ack_severity=severity, acked_at=:now WHERE resolved_at IS NULL AND severity<>'critical'"
+                " ack_severity=severity, acked_at=:now, ack_raised_at=raised_at"
+                " WHERE resolved_at IS NULL AND severity<>'critical'"
                 " AND (key=:key OR substr(key, 1, length(:prefix))=:prefix)",
                 {**chosen, "until": ts(until), "note": note, "now": ts(now)},
             )
@@ -685,7 +689,7 @@ class StateStore:
             ]
             c.execute(
                 "UPDATE alerts SET acked_until=NULL, ack_note=NULL, ack_message=NULL, ack_severity=NULL,"
-                " acked_at=NULL"
+                " acked_at=NULL, ack_raised_at=NULL"
                 " WHERE acked_until IS NOT NULL AND (key=:key OR substr(key, 1, length(:prefix))=:prefix)",
                 chosen,
             )

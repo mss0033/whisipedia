@@ -36,7 +36,8 @@ def ack_state(row: Mapping[str, Any], now: datetime) -> str:
     * ``"active"``: acknowledged, and it is still the alert that was acknowledged;
     * ``"expired"``: the date has passed (or the row claims a longer run than ``ALERT_ACK_MAX``);
     * ``"changed"``: it says something else now, or is more severe, than when it was acknowledged,
-      or it was raised after that (resolved and raised again: a condition that came back);
+      or it was raised after that (resolved and raised again: a condition that came back; its
+      ``raised_at`` is not the one it had then);
     * ``"critical"``: it is critical. A critical alert is never set aside, whatever the row holds.
 
     Only ``"active"`` takes an alert out of the counts. Every doubt (a date that does not parse, a
@@ -66,9 +67,12 @@ def ack_state(row: Mapping[str, Any], now: datetime) -> str:
         raised = parse_ts(str(row.get("raised_at") or "")) if row.get("raised_at") else None
     except ValueError:
         raised = None
-    if raised is None or raised > since:
+    if raised is None or raised > since or str(row.get("raised_at")) != str(row.get("ack_raised_at") or ""):
         # Raised (again, or more severe) after it was acknowledged: that is news, whatever it says.
-        # An alert that was fixed and comes back must not come back silent.
+        # An alert that was fixed and comes back must not come back silent. Known by its raised_at
+        # being another one than at the acknowledgement, not only by its being later: this machine's
+        # clock runs fast and is stepped back, so a raise minutes after the acknowledgement can carry
+        # the earlier stamp of the two (and one in the same microsecond the same).
         return "changed"
     return "active" if until > now else "expired"
 
