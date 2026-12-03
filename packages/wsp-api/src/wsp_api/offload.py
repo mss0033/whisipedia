@@ -34,7 +34,7 @@ import queue
 import threading
 import time
 from collections import OrderedDict
-from collections.abc import Callable, Generator
+from collections.abc import Awaitable, Callable, Generator
 from concurrent.futures import Future, wait
 from concurrent.futures import TimeoutError as FutureTimeout
 from typing import Any
@@ -111,14 +111,29 @@ def wait_for[T](future: Future[T], usual: float | None, patient_for: float = 0.0
     more = pool.grant(call, patient_for) if patient_for > (usual or 0.0) else 0.0
     if not more:
         return future.result(timeout=pool.remaining(call) if usual is None else usual)
+    told = False
     try:
         future.add_done_callback(lambda _: call.wakeup.set())
         while not future.done():
-            # A caller that left: no longer than usual. Else the time given.
-            left = started + ((usual or 0.0) if pool.abandoned(call) else more) - time.monotonic()
+            # A caller that left, or a storage that stopped answering since the time was given (the
+            # watch hears of a share that went away up to 25 s after its workers died of it, and the
+            # requests given the time meanwhile waited all of it): no longer than usual. Else the
+            # time given.
+            over = pool.abandoned(call)
+            if not over and not pool.worth_waiting():
+                over = True
+                if not told:  # once a call: a wait cut for a share that only was slow must show
+                    told = True
+                    log.warning(
+                        "%s: the storage stopped answering: a wait for an archive ends after %.0f s of %.0f",
+                        pool.name,
+                        time.monotonic() - started,
+                        more,
+                    )
+            left = started + ((usual or 0.0) if over else more) - time.monotonic()
             if left <= 0:
                 raise FutureTimeout
-            call.wakeup.wait(left)
+            call.wakeup.wait(min(left, GONE_EVERY))
             call.wakeup.clear()  # what set it is seen by the checks above: they come after
         return future.result()
     finally:
@@ -126,6 +141,10 @@ def wait_for[T](future: Future[T], usual: float | None, patient_for: float = 0.0
 
 
 _Job = tuple[Callable[[], Any], Future[Any]] | None
+
+# Seconds between two looks at whether the caller of a call is still there (``Offload.run``'s ``gone``)
+# and, in a long wait, at whether the storage still answers (``patient_if``).
+GONE_EVERY = 1.0
 
 
 class DaemonPool:
@@ -188,12 +207,17 @@ class Offload:
         share: bool = False,
         on_storage_error: Callable[[], None] | None = None,
         patient: int = 0,
+        patient_if: Callable[[], bool] | None = None,
     ) -> None:
         """``patient``: how many calls at a time may hold more time than ``timeout`` (:func:`wait_for`).
         None by default: a pool gives it only when told to, and then to fewer calls than it has
         threads (the library's gives half), so the rest are never held past the usual deadline by
         archives that are still opening (2026-10-19: every thread waited for a cold open and page
-        views failed as busy).
+        views failed as busy). ``patient_if``: asked before the time is given, which it is only while
+        this answers true (the library's: while its storage answers). An archive on a share that is
+        away does not open however long it is waited for, and its workers have died of it, so every
+        archive counts as not open: without this each document was answered 503 after two minutes,
+        not at the usual deadline (verification of D1, 2026-12-02).
 
         ``share``: this pool's calls read the library's share and nothing else, so "no such file"
         from one is the share not being mounted (503), not a bug (500). ``on_storage_error`` hears of
@@ -213,9 +237,11 @@ class Offload:
         self.timed_out = 0
         self.storage_errors = 0
         self.patient_capacity = max(0, patient)
+        self.patient_if = patient_if
         self.patient = 0  # calls holding more time now (each in its one long wait)
         self.patience_granted = 0
         self.patience_refused = 0
+        self.left = 0  # calls whose caller went away before the answer (``run``'s ``gone``)
 
     def _release(self, _: Future[Any]) -> None:
         with self._lock:
@@ -224,12 +250,15 @@ class Offload:
 
     def grant(self, call: _Deadline, seconds: float) -> float:
         """:func:`wait_for`'s long wait for ``call``, one of this pool's: ``seconds``, or ``0.0``."""
+        # Asked outside the lock (it is the storage watch's, with a lock of its own), and only for a
+        # call that may get the time: ``willing`` is written by this thread alone.
+        worth_it = not (call.willing and self.patient_capacity) or self.worth_waiting()
         with self._lock:
             now = time.monotonic()
             # Only where the route asked; once a call; and not after the caller got its 503 or left.
             if not call.willing or call.asked or call.gone or call.at <= now:
                 return 0.0
-            if self.patient >= self.patient_capacity:
+            if self.patient >= self.patient_capacity or not worth_it:
                 self.patience_refused += 1
                 return 0.0
             call.patient = call.asked = True
@@ -237,6 +266,10 @@ class Offload:
             self.patience_granted += 1
             call.at = max(call.at, now + seconds + call.base)
             return seconds
+
+    def worth_waiting(self) -> bool:
+        """Whether a long wait is (still) worth it: ``patient_if``'s answer. Never under the lock."""
+        return self.patient_if is None or self.patient_if()
 
     def settle(self, call: _Deadline) -> None:
         """The wait ``call`` was given time for is over: its own deadline from now. The event loop
@@ -278,7 +311,19 @@ class Offload:
         finally:
             _CALL.reset(token)
 
-    async def run[R](self, fn: Callable[[], R], *, timeout: float | None = None) -> R:
+    async def run[R](
+        self,
+        fn: Callable[[], R],
+        *,
+        timeout: float | None = None,
+        gone: Callable[[], Awaitable[bool]] | None = None,
+    ) -> R:
+        """``gone``: whether the caller has left (a request's ``is_disconnected``), looked at every
+        :data:`GONE_EVERY` seconds while the call is awaited. The server does not cancel the request
+        of a reader who closed the connection, so without it a document waiting for its archive to
+        open kept its place among the patient, and its thread, until the open ended: four clicks
+        on, none was left (verification of D1, 2026-12-02, over a real socket). Such a call is
+        abandoned as a cancelled one is, and answered 503 to nobody."""
         if not self._slots.acquire(blocking=False):
             with self._lock:
                 self.shed += 1
@@ -311,9 +356,17 @@ class Offload:
                     raise TimeoutError
                 nudge = asyncio.ensure_future(moved.wait())
                 try:
-                    await asyncio.wait({waiter, nudge}, timeout=left, return_when=asyncio.FIRST_COMPLETED)
+                    await asyncio.wait(
+                        {waiter, nudge},
+                        timeout=left if gone is None else min(left, GONE_EVERY),
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
                 finally:
                     nudge.cancel()
+                if gone is not None and not waiter.done() and await gone():
+                    with self._lock:
+                        self.left += 1
+                    raise ApiError(503, "unavailable", "the caller left", retry_after=RETRY_AFTER)
             return waiter.result()
         except TimeoutError:
             with self._lock:

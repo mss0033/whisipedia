@@ -174,6 +174,8 @@ class Library:
             # the threads at most, so the other half keeps answering at the usual deadline; one of
             # two or three; none of one (it would be the whole pool).
             patient=max(1, settings.nas_workers // 2) if settings.nas_workers > 1 else 0,
+            # Not while the storage does not answer: nothing opens then, and 503 is due at once.
+            patient_if=lambda: self.storage.state() == "ok",
         )
         self.searches = Offload(
             workers=settings.search_workers,

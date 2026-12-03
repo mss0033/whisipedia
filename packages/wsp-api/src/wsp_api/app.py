@@ -390,7 +390,9 @@ def _v1(lib: Library, settings: ApiSettings) -> APIRouter:
             )
             return model.model_dump_json().encode("utf-8")
 
-        body = await lib.nas.run(build)
+        # ``gone``: a reader who left (the Navigator ends the request of a page it leaves) gives back
+        # the thread and the long wait for an archive that is still opening (wsp_api.offload).
+        body = await lib.nas.run(build, gone=request.is_disconnected)
         etag = _etag(body)
         headers = {"ETag": etag, "Cache-Control": DOCUMENT_CACHE}
         if _not_modified(request, etag):

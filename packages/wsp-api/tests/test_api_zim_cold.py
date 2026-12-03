@@ -8,6 +8,7 @@ worker opens slowly (a sleep before the open: no NAS).
 """
 
 import asyncio
+import contextlib
 import os
 import signal
 import threading
@@ -446,3 +447,326 @@ def test_a_page_of_an_archive_still_opening_is_answered_not_503(tmp_path: Path) 
             assert time.monotonic() - t0 >= OPEN
     finally:
         pool.close()
+
+
+# --- verification of D1 (2026-12-02): through the API, and what the first tests did not ask ---
+
+
+def _wikis_app(tmp_path: Path, pool: ZimProcessPool, settings: ApiSettings, names: list[str]) -> Any:
+    """Like :func:`_wiki_app`, with one Kiwix source (one archive, one page) per name."""
+    vault = InMemoryVault(root=tmp_path)
+    kiwix = next(s for s in SAMPLE_SOURCES if s.adapter == "kiwix-opds")
+    services = replace(sample_services(), vault=cast(Vault, vault))
+    for name in names:
+        rel = f"upstream/{name}_2026-09.zim"
+        page = f"<title>{name}</title><p>hi from {name}</p>"
+        write_zim(tmp_path / name / SAMPLE_GEN_2 / rel, name, [("A/Page", "text/html", page)], [])
+        art = Artifact(name, SAMPLE_GEN_2, PurePosixPath(rel), 1, "s" * 64, "b" * 64)
+        vault.add(Generation(name, SAMPLE_GEN_2, GenerationStatus.SEALED, artifacts=(art,)), promote=True)
+        services = replace(services, sources=(*services.sources, replace(kiwix, id=name, name=name)))
+    services = replace(services, assets=ZimAssetStore(services.vault, pool))
+    return create_app(services, settings)
+
+
+def test_archives_opening_at_once_leave_the_rest_of_the_library_answering(tmp_path: Path) -> None:
+    """Three documents of three archives that are not open, a route pool of four threads (two may
+    wait): two wait for their archives and are answered, the third is told to come back (503 with
+    Retry-After, at the reader's deadline, not after the open), and meanwhile health, a search and a
+    document of another source answer at once."""
+
+    class Pool(SlowOpenPool):
+        open_seconds = 3.0
+
+    names = ["wiki0", "wiki1", "wiki2"]
+    pool = Pool(workers=1, max_open=8, timeout=READ)
+    app = _wikis_app(
+        tmp_path, pool, ApiSettings(nas_timeout_seconds=ROUTE, nas_workers=4, nas_queue=4), names
+    )
+    nas = app.state.library.nas
+
+    async def scenario() -> None:
+        async with local_async_client(app) as c:
+
+            async def get(url: str, delay: float) -> tuple[int, float, str | None, str]:
+                await asyncio.sleep(delay)
+                t0 = time.monotonic()
+                r = await c.get(url)
+                return r.status_code, time.monotonic() - t0, r.headers.get("Retry-After"), r.text
+
+            cold = [get(document_href(f"wsp:{n}/A/Page"), 0.05 * i) for i, n in enumerate(names)]
+            # While the archives open (the worker starts, then 3 s): 1 s to 2 s in.
+            warm = [
+                get("/v1/health", 1.0),
+                get("/v1/documents/wsp%3Arfc%2F9110", 1.2),
+                get("/v1/search?q=http", 1.4),
+                get("/v1/documents/wsp%3Arfc%2F9110", 2.0),
+            ]
+            got = await asyncio.gather(*cold, *warm)
+            answered = [g for g in got[:3] if g[0] == 200]
+            refused = [g for g in got[:3] if g[0] == 503]
+            assert (len(answered), len(refused)) == (2, 1), got
+            assert all(took >= 3.0 and "hi from wiki" in text for _, took, _, text in answered), got
+            _, took, retry_after, text = refused[0]
+            assert took < 2.0, "refused at the reader's deadline, long before the open ended"
+            assert retry_after == "5"
+            assert '"zim_unavailable"' in text
+            assert "may still be opening" in text
+            assert [status for status, *_ in got[3:]] == [200, 200, 200, 200], got
+            assert all(took < 0.5 for _, took, *_ in got[3:]), got
+            assert (nas.patient_capacity, nas.patience_granted, nas.patience_refused) == (2, 2, 1)
+            assert (nas.patient, nas.admitted) == (0, 0)
+            # The one refused comes back (as the Navigator does, by itself): its open went on.
+            deadline = time.monotonic() + 20
+            while (r := await c.get(document_href(f"wsp:{names[2]}/A/Page"))).status_code == 503:
+                assert time.monotonic() < deadline
+                await asyncio.sleep(0.2)
+            again = [await c.get(document_href(f"wsp:{n}/A/Page")) for n in names]
+            assert [r.status_code, *(a.status_code for a in again)] == [200, 200, 200, 200]
+            assert (nas.patient, nas.admitted) == (0, 0)
+
+    try:
+        asyncio.run(scenario())
+    finally:
+        pool.close()
+
+
+def test_a_page_is_answered_after_its_archives_worker_died_and_opens_it_again(tmp_path: Path) -> None:
+    """Through the API: what a SIGBUS from the share does to a worker makes every archive it held a
+    first read again, and the document asked next waits for the new worker's open (longer than both
+    deadlines here), answered 200 where it was 503."""
+    pool = SlowOpenPool(workers=1, max_open=4, timeout=READ)
+    app = _wiki_app(tmp_path, pool, ApiSettings(nas_timeout_seconds=ROUTE))
+    file = str(tmp_path / "wiki" / SAMPLE_GEN_2 / "upstream/wiki_2026-09.zim")
+    try:
+        assert pool.warm(file) == 1  # open, as the warm-up leaves it
+        with local_client(app) as c:
+            first = _pid(pool)
+            os.kill(first, signal.SIGKILL)
+            deadline = time.monotonic() + 10
+            while cast(Any, pool.stats())["workers"][0]["pid"] is not None:  # the pool has heard
+                assert time.monotonic() < deadline
+                time.sleep(0.02)
+            t0 = time.monotonic()
+            r = c.get(document_href("wsp:wiki/A/Page"))
+            assert r.status_code == 200, r.text
+            assert "hi" in r.json()["html"]
+            assert time.monotonic() - t0 >= OPEN > ROUTE
+            assert _pid(pool) != first
+    finally:
+        pool.close()
+
+
+def test_no_long_wait_for_an_archive_while_the_storage_does_not_answer(tmp_path: Path) -> None:
+    """A share that is away opens nothing, and its workers have died of it (every archive is a first
+    read): the document is answered 503 at the usual deadline, as before, not after the whole of
+    the time an open may take (120 s in the server). When the share answers again, so does the wait."""
+
+    class Pool(SlowOpenPool):
+        open_seconds = 2.5
+
+    root = tmp_path / "share"
+    pool = Pool(workers=1, max_open=4, timeout=READ)
+    app = _wiki_app(tmp_path, pool, ApiSettings(nas_timeout_seconds=ROUTE))
+    lib = app.state.library
+    lib.storage.roots = (root,)
+    try:
+        with local_client(app) as c:
+            assert lib.storage.look() is False  # as the storage watch does, every 15 s
+            assert c.get("/v1/health").json()["storage"] == "unreachable"
+            t0 = time.monotonic()
+            r = c.get(document_href("wsp:wiki/A/Page"))
+            took = time.monotonic() - t0
+            assert (r.status_code, r.headers.get("Retry-After")) == (503, "5"), r.text
+            assert took < 1.5, took
+            assert (lib.nas.patience_granted, lib.nas.patience_refused, lib.nas.patient) == (0, 1, 0)
+
+            root.mkdir()
+            assert lib.storage.look() is True
+            r = c.get(document_href("wsp:wiki/A/Page"))
+            assert r.status_code == 200, r.text
+            assert lib.nas.patience_granted == 1
+    finally:
+        pool.close()
+
+
+def test_the_first_request_after_a_start_waits_before_the_storage_was_looked_at(tmp_path: Path) -> None:
+    """Right after a start the watch has not looked at the share yet (and its first look may take a
+    while): the storage counts as answering until a look says otherwise, so the first document asked
+    for, the one the long wait exists for, is given it."""
+    root = tmp_path / "share"
+    root.mkdir()
+    pool = SlowOpenPool(workers=1, max_open=4, timeout=READ)
+    app = _wiki_app(tmp_path, pool, ApiSettings(nas_timeout_seconds=ROUTE))
+    lib = app.state.library
+    lib.storage.roots = (root,)  # a watch with a share to look at, and no look yet
+    try:
+        with local_client(app) as c:
+            assert c.get("/v1/health").json()["storage"] == "ok"
+            t0 = time.monotonic()
+            r = c.get(document_href("wsp:wiki/A/Page"))
+            assert r.status_code == 200, r.text
+            assert time.monotonic() - t0 >= OPEN > ROUTE
+            assert (lib.nas.patience_granted, lib.nas.patience_refused, lib.nas.patient) == (1, 0, 0)
+    finally:
+        pool.close()
+
+
+def test_a_reader_who_closed_the_connection_gives_the_wait_back(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The server does not cancel the request of a reader who went away (seen over a real socket:
+    the place among the patient was held until the archive opened), so the document route asks
+    whether the reader is still there. The ASGI app is called as a server calls it."""
+    from wsp_api import offload
+
+    monkeypatch.setattr(offload, "GONE_EVERY", 0.05)
+
+    class Pool(SlowOpenPool):
+        open_seconds = 5.0
+
+    pool = Pool(workers=1, max_open=4, timeout=READ)
+    app = _wiki_app(tmp_path, pool, ApiSettings(nas_timeout_seconds=ROUTE))
+    nas = app.state.library.nas
+    href = document_href("wsp:wiki/A/Page")
+
+    async def scenario() -> None:
+        left = asyncio.Event()
+        asked = 0
+        sent: list[dict[str, Any]] = []
+
+        async def receive() -> dict[str, Any]:
+            nonlocal asked
+            asked += 1
+            if asked == 1:
+                return {"type": "http.request", "body": b"", "more_body": False}
+            await left.wait()
+            return {"type": "http.disconnect"}
+
+        async def send(message: dict[str, Any]) -> None:
+            sent.append(message)
+
+        scope = {
+            "type": "http",
+            "asgi": {"version": "3.0"},
+            "http_version": "1.1",
+            "method": "GET",
+            "scheme": "http",
+            "path": href.replace("%3A", ":").replace("%2F", "/"),
+            "raw_path": href.encode(),
+            "query_string": b"",
+            "root_path": "",
+            "headers": [(b"host", b"127.0.0.1")],
+            "client": ("127.0.0.1", 50000),
+            "server": ("127.0.0.1", 80),
+        }
+        t0 = time.monotonic()
+        request = asyncio.ensure_future(app(scope, receive, send))
+        await asyncio.sleep(0.8)
+        assert (nas.patient, nas.left) == (1, 0), "still there: the wait is held"
+        left.set()
+        deadline = time.monotonic() + 2
+        while nas.patient:
+            assert time.monotonic() < deadline, "the place among the patient is given back"
+            await asyncio.sleep(0.02)
+        await request
+        assert time.monotonic() - t0 < 4.0, "long before the archive opened"
+        assert nas.left == 1
+        deadline = time.monotonic() + 2
+        while nas.admitted:  # and the thread: it waits no longer than a read may
+            assert time.monotonic() < deadline
+            await asyncio.sleep(0.02)
+
+    try:
+        asyncio.run(scenario())
+    finally:
+        pool.close()
+
+
+def test_the_patient_are_counted_right_whatever_ends_their_wait() -> None:
+    """Answers, errors, deadlines, cancelled requests and callers who left, many at once: never
+    more than the pool allows wait, and none is counted after its wait (a place lost for good would
+    shrink the cap, down to no long wait at all)."""
+    import random
+
+    rnd = random.Random(7)
+    peak = 0
+
+    async def scenario() -> None:
+        nonlocal peak
+        nas = Offload(workers=6, queue=24, timeout=0.2, name="nas", patient=3)
+
+        def work(kind: str, after: float) -> int:
+            nonlocal peak
+            future: Future[int] = Future()
+            if kind == "answer":
+                threading.Timer(after, future.set_result, [1]).start()
+            elif kind == "error":
+                threading.Timer(after, future.set_exception, [ValueError("x")]).start()
+            with waiting_for_opens():
+                try:
+                    return wait_for(future, 0.05, 0.5)
+                finally:
+                    peak = max(peak, nas.patient)
+
+        async def one() -> None:
+            kind, after = rnd.choice(["answer", "error", "never"]), rnd.random() * 0.4
+            end, at = rnd.choice(["stay", "cancel", "leave"]), time.monotonic() + rnd.random() * 0.3
+
+            async def gone() -> bool:
+                return time.monotonic() >= at
+
+            task = asyncio.ensure_future(
+                nas.run(lambda: work(kind, after), gone=gone if end == "leave" else None)
+            )
+            if end == "cancel":
+                await asyncio.sleep(max(0.0, at - time.monotonic()))
+                task.cancel()
+            with contextlib.suppress(ApiError, ValueError, asyncio.CancelledError):
+                await task
+
+        try:
+            for _ in range(8):
+                await asyncio.gather(*(one() for _ in range(24)))
+                assert 0 <= nas.patient <= 3
+            deadline = time.monotonic() + 5
+            while nas.admitted:
+                assert time.monotonic() < deadline
+                await asyncio.sleep(0.02)
+            assert (nas.patient, peak) == (0, 3)
+            assert min(nas.patience_granted, nas.patience_refused) > 20
+            assert nas.left > 0
+        finally:
+            nas.close()
+
+    asyncio.run(scenario())
+
+
+def test_a_wait_already_given_ends_when_the_storage_stops_answering() -> None:
+    """The share goes away while a request waits for its archive (the worker died of it, the watch
+    hears up to 25 s later): the wait given before that ends within a second of the watch saying
+    so, not after all of it (120 s in the server), and the place among the patient is free."""
+    never: Future[None] = Future()
+    ok = True
+
+    def page() -> None:
+        with waiting_for_opens():
+            wait_for(never, READ, 30.0)
+
+    async def scenario() -> None:
+        nonlocal ok
+        nas = Offload(workers=4, queue=4, timeout=ROUTE, name="nas", patient=2, patient_if=lambda: ok)
+        try:
+            t0 = time.monotonic()
+            waiting = asyncio.ensure_future(nas.run(page))
+            await asyncio.sleep(0.5)
+            assert (nas.patient, waiting.done()) == (1, False), "past the reader's deadline, still waiting"
+            ok = False
+            with pytest.raises(ApiError) as caught:  # the reader's own timeout, as the route sees it
+                await waiting
+            assert (caught.value.status, caught.value.retry_after) == (503, "5")
+            assert time.monotonic() - t0 < 0.5 + 1.0 + 1.0
+            assert (nas.patient, nas.patience_granted) == (0, 1)
+        finally:
+            nas.close()
+
+    asyncio.run(scenario())

@@ -108,9 +108,15 @@ and needs an ADR.
   building waits the same way. One such wait per request, and half of `nas_workers` requests in one
   at a time (4 of the default 8; 1 of 2 or 3; none with a single worker, where the longer wait is
   off). A request over that, a stand-in's lookup, a page's link checks, its images, a search and
-  every other route keep the usual deadlines; a request whose reader left gives its place back at
-  once; and the open goes on in the worker for the retry (`wsp_api.zimpool`,
-  `wsp_api.offload.wait_for`). `[api] zim_cold_timeout_seconds = 0` turns the longer wait off.
+  every other route keep the usual deadlines; a request whose reader left gives its place back
+  within a second (the route asks the connection every second: the server does not cancel the
+  request of a reader who closed it); and the open goes on in the worker for the retry
+  (`wsp_api.zimpool`, `wsp_api.offload.wait_for`). No longer wait is given while `/v1/health` says
+  `storage: "unreachable"`, and one already given ends within a second of that: a share that is
+  away opens nothing, and the answer is 503 at the usual deadline (at once for a request that waited
+  for another's build of the same page: its only deadline was the wait). A wait cut so is logged
+  once, and so is a look at the share that took over 10 s (it counts as unreachable meanwhile).
+  `[api] zim_cold_timeout_seconds = 0` turns the longer wait off.
 
 ### Automation must mark itself
 

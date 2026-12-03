@@ -70,8 +70,13 @@ class StorageWatch:
                     break
         finally:
             with self._lock:
-                self._looks.pop(token, None)
+                took = self._clock() - self._looks.pop(token, self._clock())
                 was, self._ok = self._ok, ok
+        if ok and took > STALE_AFTER:
+            # Said nowhere else: the state was "unreachable" meanwhile without a line in the log.
+            log.warning(
+                "storage: a look took %.0f s: unreachable for the part over %.0f s", took, STALE_AFTER
+            )
         if was and not ok:
             log.warning("storage: does not answer: %s", why)
         elif ok and not was:
