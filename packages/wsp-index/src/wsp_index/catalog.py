@@ -46,6 +46,7 @@ import re
 import threading
 import time
 import unicodedata
+from collections import OrderedDict
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import date
@@ -63,6 +64,8 @@ from wsp_core.model import Category, ChangeRecord, DayEvent, SourceSpec
 from wsp_core.ports import ChangeFeed
 from wsp_index.linkrank import StaticRank
 from wsp_index.refinery import (
+    FORMAT_VERSION,
+    SUCCESS_FILE,
     RefineryReader,
     current_generation,
     generation_dir,
@@ -81,6 +84,10 @@ PATCH_DRIFT = 0.01
 most this share of the source (:func:`patch_source_catalog`)."""
 RESCAN_DAYS = 7.0
 """...and its last full scan is younger than this (the lists miss the documents added since)."""
+MAX_READERS = 8
+"""Readers kept open for random picks (:class:`RefineryCatalog`): the sources picked most recently."""
+READER_IDLE_SECONDS = 900.0
+"""...and one no pick asked for in this long is let go."""
 
 _MONTHS = (
     "January",
@@ -796,8 +803,18 @@ class RefineryCatalog:
         reload_seconds: float = 5.0,
         monotonic: Callable[[], float] = time.monotonic,
         map_root: Path | None = None,
+        max_readers: int = MAX_READERS,
+        idle_seconds: float = READER_IDLE_SECONDS,
     ) -> None:
-        """``map_root``: a local directory for the id-map sidecars, for a Refinery on the NAS (ADR-0011).
+        """``max_readers``, ``idle_seconds``: the readers random picks open are kept for the
+        ``max_readers`` sources picked most recently, and let go after ``idle_seconds`` without a pick
+        (:meth:`release_idle`; 0: never). One was kept for every source ever picked from, for the
+        life of the API, each with up to 16 open files' footers (1-3 MB each, measured 2026-12-03)
+        and two row groups. The price: a pick from a source that is not among them opens its reader
+        again (the seal, the shadow table where there is one, the footer of the id index and of a
+        part, over the NAS; not measured there).
+
+        ``map_root``: a local directory for the id-map sidecars, for a Refinery on the NAS (ADR-0011).
         Without one a reader there loads each source's whole id index into memory (~20 bytes a
         document, read over the network) on its first random pick."""
         self.refinery_root = refinery_root
@@ -810,7 +827,12 @@ class RefineryCatalog:
         self._monotonic = monotonic
         self._lock = threading.Lock()
         self._entries: dict[str, tuple[float, _Entry | None]] = {}
-        self._readers: dict[tuple[str, str], RefineryReader] = {}  # current generation of each source
+        # The current generation of the sources picked from most recently, least recent first.
+        self._readers: OrderedDict[tuple[str, str], RefineryReader] = OrderedDict()
+        self._reader_used: dict[tuple[str, str], float] = {}
+        self._doc_counts: dict[tuple[str, str], int] = {}  # the current generation's, per source
+        self._max_readers = max(1, max_readers)
+        self._reader_idle = idle_seconds
         self._building: dict[tuple[str, str], threading.Lock] = {}
         self._current: dict[str, tuple[float, str | None]] = {}  # source -> (asked at, generation)
 
@@ -881,12 +903,17 @@ class RefineryCatalog:
         with self._lock:
             cached = self._readers.get(key)
             if cached is not None:
+                self._readers.move_to_end(key)
+                self._reader_used[key] = self._monotonic()
                 return cached
             building = self._building.setdefault(key, threading.Lock())
         with building:  # one construction per key (review 2026-10-14 #2, as in the docstore)
             try:
                 with self._lock:
                     cached = self._readers.get(key)
+                    if cached is not None:
+                        self._readers.move_to_end(key)
+                        self._reader_used[key] = self._monotonic()
                 if cached is not None:
                     return cached
                 gen_dir = generation_dir(self.refinery_root, source_id, gen)
@@ -898,18 +925,80 @@ class RefineryCatalog:
                     for old in [k for k in self._readers if k[0] == source_id]:
                         del self._readers[old]
                     self._readers[key] = reader
+                    self._reader_used[key] = self._monotonic()
+                    self._release_readers(keep=key)
                 return reader
             finally:
                 with self._lock:
                     if self._building.get(key) is building:
                         del self._building[key]
 
+    def _release_readers(self, keep: tuple[str, str] | None = None) -> int:
+        """Under the lock: the readers idle for too long go, then the least recently used over the
+        count. ``keep``: the one just opened. How many went."""
+        before = len(self._readers)
+        if self._reader_idle > 0:
+            cutoff = self._monotonic() - self._reader_idle
+            idle = [k for k in self._readers if k != keep and self._reader_used.get(k, cutoff) < cutoff]
+            for key in idle:
+                del self._readers[key]
+        while len(self._readers) > self._max_readers:
+            self._readers.popitem(last=False)
+        for key in [k for k in self._reader_used if k not in self._readers]:
+            del self._reader_used[key]
+        return before - len(self._readers)
+
+    def release_idle(self) -> int:
+        """Let go of the readers no pick asked for in ``idle_seconds``; how many went (for a timer)."""
+        with self._lock:
+            return self._release_readers()
+
+    def open_readers(self) -> list[tuple[str, str, int]]:
+        """``(source, generation, estimated bytes)`` of each open reader (the memory report)."""
+        from wsp_index.docstore import _reader_cost  # pyright: ignore[reportPrivateUsage]
+
+        with self._lock:
+            held = list(self._readers.items())
+        return [(key[0], key[1], _reader_cost(r)) for key, r in held]  # costed outside the lock
+
+    def _sealed_docs(self, source_id: str, gen: str) -> int | None:
+        """The live documents of a sealed generation: its seal's count, else (a seal written before
+        the count was, or one this reader refuses) its reader's answer. ``None``: not sealed."""
+        gen_dir = generation_dir(self.refinery_root, source_id, gen)
+        try:
+            meta = json.loads((gen_dir / SUCCESS_FILE).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            meta = None
+        if isinstance(meta, dict) and cast(dict[str, object], meta).get("format") == FORMAT_VERSION:
+            docs = cast(dict[str, object], meta).get("docs")
+            if isinstance(docs, int) and not isinstance(docs, bool) and docs >= 0:
+                return docs
+        reader = self._reader(source_id)
+        return None if reader is None else len(reader)
+
     # --- Catalog ---
 
     def doc_count(self, source_id: str) -> int | None:
-        reader = self._reader(source_id)
-        if reader is not None:
-            return len(reader)  # from _SUCCESS.json: no Parquet footer is read
+        """From the current generation's seal, remembered per generation: no reader is opened or
+        kept for it. The API's snapshot asks for every source every half minute, and through a
+        reader that kept one open per source for good (and, with the readers bounded, would open
+        one per source per snapshot: a seal and a shadow table each, over the NAS). A generation
+        sealed again under the same id keeps its first count until the API restarts, as it did
+        while the reader was kept."""
+        gen = self._current_generation(source_id)
+        if gen is not None:
+            key = (source_id, gen)
+            with self._lock:
+                known = self._doc_counts.get(key)
+            if known is not None:
+                return known
+            count = self._sealed_docs(source_id, gen)
+            if count is not None:
+                with self._lock:
+                    for old in [k for k in self._doc_counts if k[0] == source_id]:
+                        del self._doc_counts[old]
+                    self._doc_counts[key] = count
+                return count
         entry = self._entry(source_id)
         return None if entry is None else int(entry.data.get("doc_count", 0))
 

@@ -43,6 +43,9 @@ LOOKUP_WORKERS = 8
 
 CURRENT_TTL = 5.0
 
+IDLE_SECONDS = 900.0
+"""A reader nobody asked for in this long is let go (:meth:`ParquetDocumentStore.release_idle`)."""
+
 
 class ParquetDocumentStore:
     """Reads documents from ``<root>/<source_id>/<generation_id>/`` Refinery generations.
@@ -60,6 +63,16 @@ class ParquetDocumentStore:
 
     ``map_root``: a local directory for the id-map sidecars (:func:`~wsp_index.refinery.id_map_dir`),
     for a Refinery on the NAS (ADR-0011). Without it they live next to each generation.
+
+    ``idle_seconds``: a reader not asked for in this long is let go, at the next reader opened and
+    whenever :meth:`release_idle` is called (the API calls it on a timer). The bounds above are
+    ceilings, and the cache sat at them for good: every source read once since the start kept its
+    open files' footers (1-3 MB each in glibc's heap, measured 2026-12-03) and its cached row groups
+    until sixteen other sources had pushed it out. The price: the first read of a source after a
+    quiet quarter of an hour opens its reader again: the seal (read three times), the whole shadow
+    table where there is one (millions of rows for a PubMed set) and a part's footer, all over the
+    NAS; not measured there (a fraction of a second for a plain source is the expectation, more
+    for a set). 0 keeps readers until the bounds push them out.
     """
 
     def __init__(
@@ -70,12 +83,15 @@ class ParquetDocumentStore:
         memory_budget: int = 1536 * 1024 * 1024,
         map_root: Path | None = None,
         monotonic: Callable[[], float] = time.monotonic,
+        idle_seconds: float = IDLE_SECONDS,
     ) -> None:
         self.root = root
         self.map_root = map_root
         self._monotonic = monotonic
         self._current: dict[str, tuple[float, str | None]] = {}  # source -> (asked at, generation)
         self._readers: OrderedDict[tuple[str, str, bool], RefineryReader] = OrderedDict()
+        self._used: dict[tuple[str, str, bool], float] = {}  # reader -> when it was last asked for
+        self._idle = idle_seconds
         self._max = max_open_generations
         self._budget = memory_budget
         self._lock = threading.Lock()
@@ -109,6 +125,7 @@ class ParquetDocumentStore:
             cached = self._readers.get(key)
             if cached is not None:
                 self._readers.move_to_end(key)
+                self._used[key] = self._monotonic()
                 return cached
             building = self._building.setdefault(key, threading.Lock())
         # One construction per key: a cold page of hits from one source asks from several pool
@@ -120,6 +137,7 @@ class ParquetDocumentStore:
                     cached = self._readers.get(key)
                     if cached is not None:
                         self._readers.move_to_end(key)
+                        self._used[key] = self._monotonic()
                         return cached
                 gen_dir = generation_dir(self.root, source_id, generation_id)
                 if not is_sealed(gen_dir):
@@ -128,16 +146,50 @@ class ParquetDocumentStore:
                 reader = RefineryReader(gen_dir, map_ids=current, map_dir=map_dir)
                 with self._lock:
                     self._readers[key] = reader
-                    while len(self._readers) > 1 and (
-                        len(self._readers) > self._max
-                        or sum(map(_reader_cost, self._readers.values())) > self._budget
-                    ):
-                        self._readers.popitem(last=False)
+                    self._used[key] = self._monotonic()
+                    self._release(keep=key)
                 return reader
             finally:
                 with self._lock:
                     if self._building.get(key) is building:
                         del self._building[key]
+
+    def _release(self, keep: tuple[str, str, bool] | None = None) -> int:
+        """Under the lock: let go of the readers idle for too long, then of the least recently used
+        while the cache is over its count or its budget (never the last one, as before: one reader
+        over the budget alone would be opened again by the next request). ``keep``: the reader just
+        opened, the newest, so neither sweep takes it. How many went."""
+        before = len(self._readers)
+        if self._idle > 0:
+            cutoff = self._monotonic() - self._idle
+            for key in [k for k in self._readers if k != keep and self._used.get(k, cutoff) < cutoff]:
+                del self._readers[key]
+        while len(self._readers) > 1 and (
+            len(self._readers) > self._max or sum(map(_reader_cost, self._readers.values())) > self._budget
+        ):
+            self._readers.popitem(last=False)
+        for key in [k for k in self._used if k not in self._readers]:
+            del self._used[key]
+        return before - len(self._readers)
+
+    def release_idle(self) -> int:
+        """Let go of the readers nobody asked for in ``idle_seconds``, and of the least recently used
+        while the cache is over its budget (a reader's cost grows after it is opened: files, row
+        groups, id row groups). How many went. A reader in use by a request lives until that request
+        lets go of it. For a timer: without one an API nobody reads keeps what the last reader left."""
+        with self._lock:
+            return self._release()
+
+    @property
+    def memory_budget(self) -> int:
+        return self._budget
+
+    def open_readers(self) -> list[tuple[str, str, int]]:
+        """``(source, generation, estimated bytes)`` of each open reader (the memory report)."""
+        with self._lock:
+            held = list(self._readers.items())
+        # Costed outside the lock: an old seal without a count loads the id index to be measured.
+        return [(key[0], key[1], _reader_cost(r)) for key, r in held]
 
     def generations(self, source_id: str) -> list[str]:
         return sealed_generations(self.root, source_id)

@@ -52,3 +52,24 @@ def test_a_feed_without_the_index_falls_back_to_a_bounded_scan(tmp_path: Path) -
     ro = ReadOnlyChangeFeed(tmp_path / "changes.sqlite")
     small, _ = ro.tail(10, sources=["small"])
     assert [r.doc_id for r in small] == [make_doc_id("small", f"d{i}") for i in (20, 10, 0)]
+
+
+def test_a_thread_that_has_ended_does_not_keep_its_connection(tmp_path: Path) -> None:
+    """The routes run in worker threads that end after ten idle seconds: each new one opened a
+    connection that stayed open (a file handle, a page cache) until the API stopped (trawl
+    2026-11-10, M1)."""
+    import threading
+
+    _feed(tmp_path / "changes.sqlite")
+    ro = ReadOnlyChangeFeed(tmp_path / "changes.sqlite")
+    heads: list[str] = []
+    for _ in range(25):
+        worker = threading.Thread(target=lambda: heads.append(ro.head()))
+        worker.start()
+        worker.join()
+    assert len(set(heads)) == 1
+    assert len(heads) == 25
+    assert len(ro._all) <= 2  # pyright: ignore[reportPrivateUsage]  # this thread's, and the last worker's
+    assert ro.connections() <= 2
+    assert ro.head() == heads[0]  # the connections of live threads still answer
+    ro.close()

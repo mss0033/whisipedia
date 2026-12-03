@@ -9,8 +9,10 @@ TODO(index): a ``read_only`` mode in ``SqliteChangeFeed`` itself.
 
 from __future__ import annotations
 
+import contextlib
 import sqlite3
 import threading
+import weakref
 from collections.abc import Iterable, Sequence
 from pathlib import Path
 from typing import cast
@@ -38,7 +40,11 @@ class ReadOnlyChangeFeed:
         self.archive = archive  # sealed old ranges (ADR-0011); read behind the feed's archive mark
         self._busy = busy_timeout_ms
         self._local = threading.local()
-        self._all: list[sqlite3.Connection] = []
+        # Each connection with the thread it serves: a thread that has ended has its connection
+        # closed when the next one is opened. The routes run in worker threads that end after ten
+        # idle seconds, so every quiet moment made a new thread, a new connection (a file handle,
+        # its page cache) and one more entry here, kept until the API stopped.
+        self._all: list[tuple[weakref.ref[threading.Thread], sqlite3.Connection]] = []
         self._lock = threading.Lock()
         self._epoch = self._epoch_of(self._db())
 
@@ -51,8 +57,25 @@ class ReadOnlyChangeFeed:
             db.execute(f"PRAGMA busy_timeout={int(self._busy)}")
             self._local.db = db
             with self._lock:
-                self._all.append(db)
+                live: list[tuple[weakref.ref[threading.Thread], sqlite3.Connection]] = []
+                gone: list[sqlite3.Connection] = []
+                for ref, conn in self._all:
+                    thread = ref()
+                    if thread is not None and thread.is_alive():
+                        live.append((ref, conn))
+                    else:
+                        gone.append(conn)
+                live.append((weakref.ref(threading.current_thread()), db))
+                self._all = live
+            for old in gone:  # their threads have ended: nobody else holds them
+                with contextlib.suppress(sqlite3.Error):  # never this request's failure
+                    old.close()
         return db
+
+    def connections(self) -> int:
+        """Open connections: one per live thread that read the feed (and those not yet swept)."""
+        with self._lock:
+            return len(self._all)
 
     @staticmethod
     def _epoch_of(db: sqlite3.Connection) -> str:
@@ -110,7 +133,7 @@ class ReadOnlyChangeFeed:
     def close(self) -> None:
         with self._lock:
             conns, self._all = self._all, []
-        for db in conns:
+        for _, db in conns:
             db.close()
 
 
