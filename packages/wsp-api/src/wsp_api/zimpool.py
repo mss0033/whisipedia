@@ -324,7 +324,10 @@ class ZimProcessPool:
         # and its retry (or the next reader's) finds it further along.
         started = time.monotonic()
         try:
-            return wait_for(future, wait, self.cold_timeout if cold and timeout is None else 0.0)
+            # ``slow_for``: a read of an archive that is open may be one of a page's many, each slow
+            # in an archive nothing has read yet (2026-12-03: 87 lookups, 12 s and more).
+            more = self.cold_timeout if timeout is None else 0.0
+            return wait_for(future, wait, more if cold else 0.0, slow_for=more)
         except FutureTimeout as exc:
             waited = time.monotonic() - started
             if cold:

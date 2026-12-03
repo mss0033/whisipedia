@@ -403,3 +403,140 @@ def test_a_partitioned_sources_size_comes_from_the_sizes_when_its_members_are_li
     info = convert.source_info(spec, None, members=members, sizes=sizes)
     assert info.bytes == 7_000_000_000
     assert info.current_generation == "2026-10-21.b0002"
+
+
+# --- the archives readers ask for first are opened at once after a start (2026-12-03) ---
+
+
+class _Opens:
+    """A home finder that records what it is asked to open (and never has a landing page)."""
+
+    def __init__(self, result: bool | Exception | None = True) -> None:
+        self.calls: list[tuple[str, str]] = []
+        self.result = result
+
+    def open_landing(self, source_id: str, generation_id: str) -> bool | None:
+        self.calls.append((source_id, generation_id))
+        if isinstance(self.result, Exception):
+            raise self.result
+        return self.result
+
+    def home(self, source_id: str, generation_id: str) -> str | None:
+        return None
+
+
+def _rendered_with_zims(
+    count: int = 1, **state: Any
+) -> tuple[LibraryState, _Opens, list[str], threading.Event]:
+    """A server's state over the sample library where ``count`` Kiwix sources are what another
+    source's pages render with, with a snapshot kept from the last run, and a vault whose reads
+    wait for the event: the first snapshot build after the start does not end before it is set."""
+    services = sample_services()
+    kiwix = next(s for s in services.sources if s.adapter == "kiwix-opds")
+    current = services.vault.current(kiwix.id)
+    assert current is not None
+    zims = [replace(kiwix, id=f"zim{n}", name=f"zim{n}") for n in range(count)]
+    vault = cast(InMemoryVault, services.vault)
+    for z in zims:
+        vault.add(replace(current, source_id=z.id), promote=True)
+    rules = [{"source": z.id} for z in zims]
+    dump = replace(
+        next(s for s in services.sources if s.adapter != "kiwix-opds"),
+        id="dump",
+        name="dump",
+        raw={"access": {"rendition": rules}},
+    )
+    specs = (*services.sources, *zims, dump)
+    lib = Library(services)
+    seed = build_snapshot(services.vault, specs, lib.catalog)
+    catalog = lib.catalog
+    lib.close()
+    building = threading.Event()
+
+    class SlowVault:
+        def __getattr__(self, name: str) -> Any:
+            building.wait(10)
+            return getattr(services.vault, name)
+
+    made = LibraryState(
+        vault=cast(Any, SlowVault()),
+        specs=specs,
+        catalog=catalog,
+        ledger=services.ledger,
+        ops=None,
+        clock=services.clock,
+        settings=StateSettings(background=True, snapshot_seconds=3600, ops_seconds=3600),
+        **state,
+    )
+    made.core.seed(seed)
+    finder = _Opens()
+    made.home_finder = finder
+    return made, finder, [z.id for z in zims], building
+
+
+def test_the_archives_asked_for_first_are_opened_at_the_start_not_after_the_first_snapshot(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """2026-12-03: the opener ahead of readers follows a snapshot build, and the first after a start
+    took ten minutes; a reader 12 s after the restart started the 119 GB Wikipedia's open with
+    their own request. With a snapshot kept from the last run, the archives other sources' pages
+    render with are opened at once, and the log says so, one line each."""
+    state, finder, zims, building = _rendered_with_zims()
+    with caplog.at_level("WARNING", logger="wsp_api.snapshot"):
+        state.start()
+        try:
+            deadline = time.monotonic() + 5
+            while not finder.calls and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert [source for source, _ in finder.calls] == zims
+            assert state.core.errors == 0
+            assert state.core.age() is not None
+            assert cast(float, state.core.age()) > 3600, (
+                "still the kept snapshot: the first build has not ended"
+            )
+            deadline = time.monotonic() + 5
+            while not caplog.messages and time.monotonic() < deadline:
+                time.sleep(0.01)
+        finally:
+            building.set()
+            state.stop()
+    lines = [m for m in caplog.messages if m.startswith("opened ")]
+    assert len(lines) == 1
+    assert lines[0].startswith(f"opened {zims[0]}/")
+    assert lines[0].endswith(" after the start in 0 s")
+
+
+def test_only_a_few_archives_are_opened_at_the_start_and_none_without_a_snapshot_or_a_storage() -> None:
+    from wsp_api.snapshot import FIRST_OPENS
+
+    state, finder, zims, building = _rendered_with_zims(FIRST_OPENS + 3)
+    building.set()
+    assert state.open_first(state.core.peek()) == FIRST_OPENS
+    assert [source for source, _ in finder.calls] == zims[:FIRST_OPENS], "registry order, one at a time"
+
+    state, finder, _, building = _rendered_with_zims(2, storage_ok=lambda: False)
+    building.set()
+    assert state.open_first(state.core.peek()) == 0
+    assert finder.calls == [], "a storage that does not answer opens nothing"
+
+    state, finder, _, building = _rendered_with_zims(2)
+    building.set()
+    assert state.open_first(None) == 0  # a first start: no snapshot kept
+    assert finder.calls == []
+
+
+def test_an_archive_that_does_not_open_at_the_start_does_not_stop_the_others(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    state, finder, zims, building = _rendered_with_zims(2)
+    building.set()
+    finder.result = OSError("Host is down")
+    with caplog.at_level("WARNING", logger="wsp_api.snapshot"):
+        assert state.open_first(state.core.peek()) == 0
+    assert [source for source, _ in finder.calls] == zims
+    assert sum("could not open" in m for m in caplog.messages) == 2
+    finder.calls.clear()
+    finder.result = False  # the reader said no (a timeout): logged, and the next is tried
+    with caplog.at_level("WARNING", logger="wsp_api.snapshot"):
+        assert state.open_first(state.core.peek()) == 0
+    assert [source for source, _ in finder.calls] == zims

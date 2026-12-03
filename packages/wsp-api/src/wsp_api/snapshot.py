@@ -43,6 +43,10 @@ log = logging.getLogger(__name__)
 
 MAX_LEDGER_TAIL = 500  # the largest ``ledger_tail`` /v1/system accepts
 ZIM_ADAPTER = "kiwix-opds"
+# Archives opened right after a start, before the first snapshot build (``LibraryState.open_first``):
+# the ones other sources' pages render with (three on 2026-12-03: Wikipedia 118 GB, Wiktionary and
+# Wikisource 8 GB each). No more than this many, whatever the registry comes to say.
+FIRST_OPENS = 4
 
 
 class HomeFinder(Protocol):
@@ -319,6 +323,8 @@ class LibraryState:
         self._homes: dict[tuple[str, str], str | None] = {}
         self._homes_lock = threading.Lock()
         self.home_finder: HomeFinder | None = None
+        self._first_opens: threading.Thread | None = None
+        self._stopped = threading.Event()
         bg = settings.background
         self.core = Refreshed(
             "snapshot",
@@ -356,10 +362,63 @@ class LibraryState:
     def start(self) -> None:
         for part in self.parts:
             part.start()
+        if self.background and self._first_opens is None:
+            # The snapshot kept from the last run, looked at here: a first build that is quick must
+            # not hand this thread the fresh one, and two openers the same archives.
+            seed = self.core.peek()
+            self._first_opens = threading.Thread(
+                target=self.open_first, args=(seed,), name="zim-first", daemon=True
+            )
+            self._first_opens.start()
 
     def stop(self) -> None:
+        self._stopped.set()
         for part in self.parts:
             part.stop()
+
+    def open_first(self, seed: LibrarySnapshot | None) -> int:
+        """Open the archives readers ask for first, at once after a start: the archives of the
+        snapshot kept from the last run that other sources' pages render with (:func:`warm_order`),
+        at most :data:`FIRST_OPENS`, one at a time in a thread of its own. How many it opened.
+
+        The opener ahead of readers (:meth:`_find_homes`) follows a snapshot build, and the first
+        one after a start takes minutes of the share's time: on 2026-12-03 it began ten minutes
+        after the restart, and a reader 12 s after it started the 119 GB Wikipedia's open with
+        their own request (49 s, then 503). Nothing waits for this: not the start, not a request
+        (one for an archive being opened here waits on the same open), not the snapshot. With no
+        snapshot kept (a first start), or a storage that does not answer, it does nothing, and
+        :meth:`_find_homes` opens them as before. ``seed``: that snapshot. A source given a new
+        generation while the server was down has its old archive opened here (the kept snapshot
+        knows no other) and its new one by :meth:`_find_homes`: share time lost, nothing else. A
+        stop is seen between two archives; the thread is a daemon's and holds nothing."""
+        opener = getattr(self.home_finder, "open_landing", None)
+        if seed is None or not callable(opener):
+            return 0
+        opened = 0
+        for spec in [s for s in rendered_with(self._specs) if s.adapter == ZIM_ADAPTER][:FIRST_OPENS]:
+            cur = seed.source(spec.id).current
+            if cur is None:
+                continue
+            if self._stopped.is_set():
+                break
+            if self._storage_ok is not None and not self._storage_ok():
+                log.warning("the storage does not answer: no archive is opened ahead of the first snapshot")
+                break
+            started = time.monotonic()
+            try:
+                done = opener(spec.id, cur.generation_id)
+            except Exception as exc:  # a share that went away under it: the next snapshot's opener tries
+                log.warning("could not open %s/%s after the start: %s", spec.id, cur.generation_id, exc)
+                continue
+            took = time.monotonic() - started
+            # A warning so that it is seen: the server's log shows warnings and up, and this line is
+            # how a restart tells that its largest archives were open before a reader asked.
+            if done:
+                opened += 1
+                log.warning("opened %s/%s after the start in %.0f s", spec.id, cur.generation_id, took)
+            elif done is False:
+                log.warning("could not open %s/%s after the start (%.0f s)", spec.id, cur.generation_id, took)
+        return opened
 
     @property
     def background(self) -> bool:
@@ -461,6 +520,12 @@ def warm_order(specs: Sequence[SourceSpec]) -> list[SourceSpec]:
     pages render with (``access.rendition``: the Wikipedia, Wiktionary and Wikisource ZIMs), then the
     rest in registry order. In registry order the 127 GB Wikipedia ZIM opened after Stack Exchange's
     181 archives, and every encyclopedia page timed out for an hour after each restart (2026-10-16)."""
+    served = {s.id for s in rendered_with(specs)}
+    return sorted(specs, key=lambda s: s.id not in served)  # stable: registry order within each group
+
+
+def rendered_with(specs: Sequence[SourceSpec]) -> list[SourceSpec]:
+    """The sources other sources' pages render with (``access.rendition``), in registry order."""
     served: set[str] = set()
     for spec in specs:
         access = spec.raw.get("access")
@@ -468,7 +533,7 @@ def warm_order(specs: Sequence[SourceSpec]) -> list[SourceSpec]:
         for rule in cast(list[object], rules) if isinstance(rules, list) else []:
             if isinstance(rule, Mapping):
                 served.add(str(cast(Mapping[str, object], rule).get("source", "")))
-    return sorted(specs, key=lambda s: s.id not in served)  # stable: registry order within each group
+    return [s for s in specs if s.id in served]
 
 
 class SnapshotVault:

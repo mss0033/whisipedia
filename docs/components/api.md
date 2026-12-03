@@ -100,11 +100,22 @@ and needs an ADR.
   single-archive source's archive in turn (sources other sources render with first, then registry
   order), and one more thread opens every archive of each generation it has passed, largest first;
   so two opens at a time at most (on 2026-12-02 a 35 GB archive was still not open 30 minutes after
-  the start). An open takes longer than either deadline (that day: about 80 s for the 119 GB
+  the start). That opener follows a snapshot build, and the first one after a start takes minutes
+  (ten on 2026-12-03), so the archives other sources render with (at most 4: Wikipedia, Wiktionary,
+  Wikisource) are also opened at once from the snapshot kept on disk, one at a time, in a thread
+  nothing waits for; the log has a line for each, `opened <source>/<generation> after the start in
+  N s` (a warning, so that it shows), or why not. An open takes longer than either deadline (that day: about 80 s for the 119 GB
   Wikipedia, 25 s for a 1 GB Wiktionary), so in `GET /v1/documents/{doc_id}` the read of the page
   itself (from the document's own archive, or the one it is rendered from) waits up to
-  `zim_cold_timeout_seconds` (120) for an archive that is not open yet, and the route is given up on
-  `nas_timeout_seconds` after that wait ended. A request for a page another request is already
+  `zim_cold_timeout_seconds` (120) for an archive that is not open yet. The page after the open is
+  part of that time: the request keeps it, and its place, while it builds the page, as long as its
+  reads of the archive are answered; it is given up on `nas_timeout_seconds` after the last read
+  that was, and never later than the time given. (On 2026-12-03 the first request after a restart
+  waited 49 s for the Wikipedia archive and was answered 503 exactly 20 s later: the page takes 87
+  entry lookups in an archive nothing has read yet, 12 s of them measured on a quiet share.) A page
+  of an archive that is open but unread is given the same once half of `nas_timeout_seconds` is
+  gone and its reads are still answered. Past the page (links, other copies, parts) the route has
+  `nas_timeout_seconds` again. A request for a page another request is already
   building waits the same way. One such wait per request, and half of `nas_workers` requests in one
   at a time (4 of the default 8; 1 of 2 or 3; none with a single worker, where the longer wait is
   off). A request over that, a stand-in's lookup, a page's link checks, its images, a search and

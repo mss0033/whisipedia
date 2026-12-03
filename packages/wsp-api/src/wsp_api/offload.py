@@ -16,9 +16,20 @@ open went on in the worker, and the fourth request answered in under two seconds
 that does not retry by itself saw an error for a page the library holds. The time is given only
 where a route asks for it (:func:`waiting_for_opens`, :func:`wait_for`: the document route, around
 the read of the document itself; not a search, not a page's link checks), by a pool told to
-(``patient``: the others give none), to a few calls at a time, once per call and only while it
-waits: the other threads keep answering at the usual deadline, and a NAS that stalls after the
-wait is answered 503 at it.
+(``patient``: the others give none), to a few calls at a time and once per call: the other threads
+keep answering at the usual deadline.
+
+The page after the wait is part of it. On 2026-12-03 the first request after a restart was given
+the wait, the archive opened after about 49 s, and the request was answered 503 exactly 20 s later:
+with the wait over it had its usual time left, and the page (Albert Einstein's) takes 87 entry
+lookups in an archive nothing has read yet, 12 s of page faults over SMB on a quiet share and more
+on a busy one. So a call given more time keeps it, and its place among the few, until the part of
+the route that asked for it ends (``waiting_for_opens``), on one condition: its reads are being
+answered. Its deadline is its usual time after the last read that was (:meth:`Offload.progressed`),
+never past the end of the time given. A NAS that stalls after the open, or between two lookups, is
+answered 503 at the usual deadline as before, and a page of an archive that is open but unread
+(the opener ahead of readers got to it, no reader has) is given the same once half its usual time
+is gone and its reads are still being answered.
 
 The threads are daemon threads, started on demand: a read stuck in the kernel on a dead SMB mount must
 not keep the process from exiting (``concurrent.futures.ThreadPoolExecutor`` joins its threads at exit).
@@ -51,12 +62,14 @@ class _Deadline:
     """When one admitted call is given up on (``time.monotonic``), and whether it was given more time.
     Read and written under its pool's lock: the event loop reads it, the pool's thread moves it."""
 
-    __slots__ = ("asked", "at", "base", "gone", "moved", "patient", "wakeup", "willing")
+    __slots__ = ("asked", "at", "base", "gone", "hung", "limit", "moved", "patient", "wakeup", "willing")
 
     def __init__(self, base: float, moved: Callable[[], None]) -> None:
         self.base = base  # the call's own deadline, in seconds: what it gets again after a long wait
         self.at = time.monotonic() + base
         self.patient = False  # holding more time now
+        self.limit = 0.0  # ... until then at the latest, however its reads are answered
+        self.hung = False  # a read of the call's was not answered in its time
         self.asked = False  # ... or has held it: a call is given it once
         self.willing = False  # inside :func:`waiting_for_opens`
         self.moved = moved  # tells the waiting event loop that ``at`` is earlier than it was
@@ -88,9 +101,13 @@ def waiting_for_opens() -> Generator[None]:
         yield
     finally:
         call.willing = was
+        if not was:  # the part that may wait is over: what follows has the call's own time
+            current[0].settle(call)
 
 
-def wait_for[T](future: Future[T], usual: float | None, patient_for: float = 0.0) -> T:
+def wait_for[T](
+    future: Future[T], usual: float | None, patient_for: float = 0.0, *, slow_for: float = 0.0
+) -> T:
     """``future``'s result, waited for in the current thread: ``usual`` seconds (``None``: until the
     current call's deadline; outside an :class:`Offload` call, as long as it takes), or up to
     ``patient_for`` seconds when that is more and the call is given the time. Raises
@@ -99,10 +116,16 @@ def wait_for[T](future: Future[T], usual: float | None, patient_for: float = 0.0
     The time is given inside :func:`waiting_for_opens` only, by a pool that gives any, while it has
     some left, once per call (one ``Offload.run``: a route cannot add long waits up), and not after
     the caller has its answer. While the wait lasts the call's deadline is ``patient_for`` away plus
-    its own; when the wait ends, however it ends, the deadline is the call's own from that moment
-    (the work after the wait gets its usual time, and no more) and the pool has the patience back.
+    its own. A wait that ends without an answer (too long, an error, a storage that went away)
+    gives the time back at once: the deadline is the call's own from that moment. One that ends
+    with its answer keeps the time for the reads that follow, as long as they are answered
+    (:meth:`Offload.progressed`), until the route leaves :func:`waiting_for_opens`.
     A caller that went away meanwhile (its request was cancelled) ends the long wait: the pool has
-    the patience back at once, and the thread waits no longer than ``usual``."""
+    the patience back at once, and the thread waits no longer than ``usual``.
+
+    ``slow_for``: this is one of many reads a page is made of, each short (never waited for longer
+    than ``usual``), which together may take up to that many seconds when the call is given the
+    time: see :meth:`Offload.progressed`."""
     current = _CALL.get()
     if current is None:
         return future.result(timeout=usual)
@@ -110,8 +133,15 @@ def wait_for[T](future: Future[T], usual: float | None, patient_for: float = 0.0
     started = time.monotonic()
     more = pool.grant(call, patient_for) if patient_for > (usual or 0.0) else 0.0
     if not more:
-        return future.result(timeout=pool.remaining(call) if usual is None else usual)
+        try:
+            result = future.result(timeout=pool.remaining(call) if usual is None else usual)
+        except FutureTimeout:
+            pool.stalled(call)  # a read that was not answered: no more time for this call
+            raise
+        pool.progressed(call, slow_for)
+        return result
     told = False
+    answered = False
     try:
         future.add_done_callback(lambda _: call.wakeup.set())
         while not future.done():
@@ -135,9 +165,14 @@ def wait_for[T](future: Future[T], usual: float | None, patient_for: float = 0.0
                 raise FutureTimeout
             call.wakeup.wait(min(left, GONE_EVERY))
             call.wakeup.clear()  # what set it is seen by the checks above: they come after
-        return future.result()
+        result = future.result()
+        answered = True
+        return result
     finally:
-        pool.settle(call)
+        if answered:
+            pool.progressed(call)
+        else:
+            pool.settle(call)
 
 
 _Job = tuple[Callable[[], Any], Future[Any]] | None
@@ -264,18 +299,96 @@ class Offload:
             call.patient = call.asked = True
             self.patient += 1
             self.patience_granted += 1
-            call.at = max(call.at, now + seconds + call.base)
+            call.at = call.limit = max(call.at, now + seconds + call.base)
             return seconds
+
+    def progressed(self, call: _Deadline, slow_for: float = 0.0) -> None:
+        """A read of ``call``'s was answered. For a call holding more time, its deadline is its own
+        time from now, within the time given: the page goes on while its reads are answered, and a
+        read that is not (or a stall where no read is) ends it at the usual deadline.
+
+        ``slow_for``: a call that holds none, never held any, is inside :func:`waiting_for_opens`
+        and has half its own time or less left is given that many seconds on the same terms as a
+        long wait (:meth:`grant`: a pool that gives any, a place left, a storage that answers).
+        That is a page of an archive that is open but unread; an ordinary page is answered long
+        before and never asks.
+
+        The time is for a page that makes its way over a share that answers. A storage that stopped
+        answering since ends it here, as it ends a long wait (:func:`wait_for`), and so does one
+        read that was not answered (:meth:`stalled`): some callers go on after such a read (a
+        picture's lookup that failed keeps the picture), and on a share that answers one read in
+        two every answer would have bought the next hang, to the end of the time given (140 s in
+        the server where 20 s is meant; review 2026-12-03)."""
+        if call.patient and not self.worth_waiting():  # the watch's own lock: never under this one
+            self.stalled(call)
+            return
+        with self._lock:
+            now = time.monotonic()
+            if call.gone or call.at <= now:
+                return
+            if call.patient:
+                was, call.at = call.at, min(call.limit, now + call.base)
+                earlier = call.at < was
+            else:
+                earlier = False
+                if (
+                    slow_for <= call.base
+                    or not call.willing
+                    or call.asked
+                    or call.hung  # its time went to a read that hung, not to slow answers
+                    or not self.patient_capacity
+                    or call.at - now > call.base / 2
+                ):
+                    return
+        if earlier:  # the event loop sleeps until the deadline it last read
+            call.moved()
+        if call.patient:  # only this call's own thread makes it so
+            return
+        worth_it = self.worth_waiting()  # the storage watch's own lock: never under this one
+        with self._lock:
+            now = time.monotonic()
+            if call.asked or call.gone or call.at <= now:
+                return
+            call.asked = True  # asked once, whatever the answer: not again at every lookup of the page
+            if self.patient >= self.patient_capacity or not worth_it:
+                self.patience_refused += 1
+                return
+            call.patient = True
+            self.patient += 1
+            self.patience_granted += 1
+            call.limit = now + slow_for
+            call.at = max(call.at, min(call.limit, now + call.base))
 
     def worth_waiting(self) -> bool:
         """Whether a long wait is (still) worth it: ``patient_if``'s answer. Never under the lock."""
         return self.patient_if is None or self.patient_if()
 
+    def stalled(self, call: _Deadline) -> None:
+        """A read of ``call``'s was not answered in its time, or the storage stopped answering: the
+        call has what is left of its own deadline (its usual time after its last answer), its place
+        is free, and it is given no more time whatever it reads next. Only for a read of the part
+        that may wait: one made outside it (a link check into another archive, before the document)
+        leaves the document its wait."""
+        with self._lock:
+            call.hung = True  # wherever it was: half its time gone is no sign of a slow page now
+            if not (call.willing or call.patient):
+                return
+            call.asked = True
+            if not call.patient:
+                return
+            call.patient = False
+            self.patient -= 1
+            was, call.at = call.at, min(call.at, time.monotonic() + call.base)
+            earlier = call.at < was
+        if earlier:
+            call.moved()
+
     def settle(self, call: _Deadline) -> None:
-        """The wait ``call`` was given time for is over: its own deadline from now. The event loop
-        is told: it sleeps until the deadline it last read, and a route that stalled after its archive
-        opened was given up on when the whole of the time given had passed, not ``base`` seconds
-        after the open (review 2026-12-02: 5.5 s where 1.5 s was meant)."""
+        """What ``call`` was given time for is over (the wait ended without an answer, or the route
+        left :func:`waiting_for_opens`): its own deadline from now, and its place is free. The event
+        loop is told: it sleeps until the deadline it last read, and a route that stalled after its
+        archive opened was given up on when the whole of the time given had passed, not ``base``
+        seconds after the open (review 2026-12-02: 5.5 s where 1.5 s was meant)."""
         with self._lock:
             if not call.patient:
                 return
