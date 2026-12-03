@@ -472,7 +472,7 @@ def _library_app(tmp_path: Path, pool: ZimProcessPool, settings: ApiSettings, co
     base = sample_services()
     vault = InMemoryVault(root=tmp_path)
     kiwix = next(s for s in SAMPLE_SOURCES if s.adapter == "kiwix-opds")
-    specs = []
+    specs: list[SourceSpec] = []
     for name in [*(f"cold{n}" for n in range(cold)), "open"]:
         rel = f"upstream/{name}_2026-09.zim"
         items: list[tuple[str, str, str | bytes]] = [
@@ -580,7 +580,9 @@ def test_cold_pages_of_many_archives_leave_every_other_route_its_threads(tmp_pat
             ]
             # cold2 is open by now (its refused request started the open), and unread.
             third = [get(document_href("wsp:cold2/A/Long"), OPEN + 1.4)]
-            got = await asyncio.gather(*cold, *others, *third, look())
+            watch = asyncio.ensure_future(look())
+            got = await asyncio.gather(*cold, *others, *third)
+            await watch
             first, rest, late = got[:4], got[4:16], got[16:17]
             assert sorted(s for s, _, _ in first) == [200, 200, 503, 503], first
             assert all(took < READ + 0.6 for s, took, _ in first if s == 503), first

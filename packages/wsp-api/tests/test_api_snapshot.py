@@ -573,7 +573,11 @@ def test_a_stop_while_an_archive_is_being_opened_at_the_start_says_nothing(
         done: list[int] = []
         caplog.clear()
         with caplog.at_level("WARNING", logger="wsp_api.snapshot"):
-            opener = threading.Thread(target=lambda s=state, d=done: d.append(s.open_first(s.core.peek())))
+
+            def run(state: LibraryState = state, done: list[int] = done) -> None:
+                done.append(state.open_first(state.core.peek()))
+
+            opener = threading.Thread(target=run)
             opener.start()
             assert opening.wait(5)
             state.stop()
