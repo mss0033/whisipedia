@@ -94,6 +94,7 @@ from wsp_vault.repair import RepairLadder
 
 scrub = Scrubber(vault, Path("/local/state/scrub.sqlite"), bytes_per_sec=200e6, ledger=ledger)
 report = scrub.run(max_bytes=500 * 2**30)  # resumable; call repeatedly (e.g. nightly)
+# each run logs one line, "scrub run" (logger wsp.vault.scrub: files, bytes, findings, complete, seconds)
 RepairLadder(
     vault, ledger, parity=Par2Parity(), mirror_root=second_copy, refetch=adapter_refetch
 ).repair_findings(report.findings)

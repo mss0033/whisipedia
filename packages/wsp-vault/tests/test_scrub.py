@@ -478,3 +478,35 @@ def test_a_scrub_run_by_hand_beside_the_daemon_is_waited_for(
             timer.join()
     assert len(timers) == 1
     assert (report.files_checked, report.ok, report.complete) == (2, True, True)
+
+
+def test_a_scrub_run_says_so_in_the_log(scrubber: Scrubber, seal: SealFn) -> None:
+    """Verification of D2 (2026-12-03): the scrubber wrote no log line, and whether it had run after
+    a deploy was read off the size of its state file. One line a run: files, bytes, how long."""
+    import logging
+    from typing import cast
+
+    seen: list[logging.LogRecord] = []
+
+    class Keep(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            seen.append(record)
+
+    logger = logging.getLogger("wsp.vault.scrub")
+    handler, level = Keep(), logger.level
+    logger.addHandler(handler)
+    logger.setLevel(logging.INFO)
+    try:
+        seal()
+        report = scrubber.run()
+        scrubber.run()
+    finally:
+        logger.removeHandler(handler)
+        logger.setLevel(level)
+    assert [r.getMessage() for r in seen] == ["scrub run", "scrub run"]
+    first, second = (cast(dict[str, object], r.__dict__["fields"]) for r in seen)
+    assert (first["files"], first["bytes"]) == (report.files_checked, report.bytes_hashed)
+    assert (first["files"], first["findings"], first["complete"], "aborted" in first) == (7, 0, True, False)
+    assert isinstance(first["seconds"], float)
+    assert first["seconds"] >= 0
+    assert second["files"] == 0

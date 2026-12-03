@@ -40,6 +40,7 @@ it is compared with the signed manifest, read again, before anything is reported
 from __future__ import annotations
 
 import json
+import logging
 import os
 import sqlite3
 import time
@@ -60,6 +61,9 @@ from wsp_vault.manifest import DEGRADED_NAME, MANIFEST_NAME, SIGNATURE_NAME, Man
 from wsp_vault.paritymeta import SIDECAR_PATH, SIDECAR_SIG_PATH, is_parity_path, read_sidecar
 from wsp_vault.ratelimit import RateLimiter
 from wsp_vault.vault import FileVault, SignatureError
+
+# In the ``wsp`` tree: the orchestrator's log shows it (wsp_orchestrator.jsonlog).
+log = logging.getLogger("wsp.vault.scrub")
 
 __all__ = [
     "Interrupted",
@@ -315,6 +319,24 @@ class Scrubber:
     # --- running -----------------------------------------------------------------------------------
 
     def run(self, *, max_bytes: int | None = None, max_files: int | None = None) -> ScrubReport:
+        """One scrub run, and one line of the log for it: the ledger had the only word of a run, and
+        the daemon's log none, so whether the scrub ran at all after a deploy was read off the state
+        file's size (verification of D2, 2026-12-03)."""
+        started = time.monotonic()
+        report = self._run(max_bytes=max_bytes, max_files=max_files)
+        fields: dict[str, object] = {
+            "files": report.files_checked,
+            "bytes": report.bytes_hashed,
+            "findings": len(report.findings),
+            "complete": report.complete,
+            "seconds": round(time.monotonic() - started, 1),
+        }
+        if report.aborted is not None:
+            fields["aborted"] = report.aborted
+        log.info("scrub run", extra={"fields": fields})
+        return report
+
+    def _run(self, *, max_bytes: int | None, max_files: int | None) -> ScrubReport:
         self._limiter.reset()
         try:
             self._canary()
