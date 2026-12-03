@@ -450,3 +450,318 @@ def test_a_read_that_hung_before_the_page_does_not_pass_for_a_slow_page() -> Non
             nas.close()
 
     asyncio.run(scenario())
+
+
+# --- verification of D1b (2026-12-03): the longer patience must not starve the rest of the API ---
+
+_MAPS = "usgs-historical-topo"
+_MAPS_GEN = "2026-10-11.ct"
+SONG = bytes(range(256)) * 13
+
+
+def _library_app(tmp_path: Path, pool: ZimProcessPool, settings: ApiSettings, cold: int = 4) -> Any:
+    """``cold`` Kiwix sources ``cold0``.. of one archive each (``A/Page``: PICTURES pictures; ``A/Long``:
+    60), one more, ``open``, with a short page and a recording, and a one-page map sheet in a maps
+    source: every kind of route that reads the share through the route pool."""
+    from PIL import Image
+
+    from wsp_api.testing.fakes import InMemoryDocumentStore
+    from wsp_core.ids import content_hash, make_doc_id
+    from wsp_core.model import DocRecord, SourceSpec, SourceStatus, Tier
+
+    base = sample_services()
+    vault = InMemoryVault(root=tmp_path)
+    kiwix = next(s for s in SAMPLE_SOURCES if s.adapter == "kiwix-opds")
+    specs = []
+    for name in [*(f"cold{n}" for n in range(cold)), "open"]:
+        rel = f"upstream/{name}_2026-09.zim"
+        items: list[tuple[str, str, str | bytes]] = [
+            ("A/Page", "text/html", _picture_page(PICTURES)),
+            ("A/Long", "text/html", _picture_page(60, "q")),
+            ("A/Quick", "text/html", "<title>Quick</title><p>hi</p>"),
+            ("media/song.mp3", "audio/mpeg", SONG),
+        ]
+        items += [(f"I/p{i}.png", "image/png", b"\x89PNG") for i in range(PICTURES)]
+        items += [(f"I/q{i}.png", "image/png", b"\x89PNG") for i in range(60)]
+        write_zim(tmp_path / name / SAMPLE_GEN_2 / rel, name, items, [])
+        art = Artifact(name, SAMPLE_GEN_2, PurePosixPath(rel), 1, "s" * 64, "b" * 64)
+        vault.add(Generation(name, SAMPLE_GEN_2, GenerationStatus.SEALED, artifacts=(art,)), promote=True)
+        specs.append(replace(kiwix, id=name, name=name))
+    sheet_dir = tmp_path / _MAPS / _MAPS_GEN / "upstream"
+    sheet_dir.mkdir(parents=True)
+    Image.new("RGB", (1500, 1100), (200, 40, 40)).save(sheet_dir / "sheet.pdf", resolution=72.0)
+    docs = base.documents
+    assert isinstance(docs, InMemoryDocumentStore)
+    text = "USGS 1:62,500 Sandisfield, CT 1907"
+    docs.put(
+        _MAPS_GEN,
+        DocRecord(
+            doc_id=make_doc_id(_MAPS, "sheet"),
+            source_id=_MAPS,
+            native_id="sheet",
+            title="Sheet",
+            lang="en",
+            license="LicenseRef-US-Gov-PD",
+            text=text,
+            content_hash=content_hash(text),
+            html_ref=f"file:{_MAPS_GEN}/upstream/sheet.pdf",
+        ),
+    )
+    maps = SourceSpec(
+        id=_MAPS,
+        name="USGS Historical Topographic Map Collection",
+        tier=Tier.T2,
+        status=SourceStatus.ACTIVE,
+        license="LicenseRef-US-Gov-PD",
+        legal_basis="public-domain",
+        domain=("geography", "maps"),
+    )
+    services = replace(base, vault=cast(Vault, vault), sources=(*base.sources, *specs, maps))
+    services = replace(services, assets=ZimAssetStore(services.vault, pool))
+    return create_app(services, settings)
+
+
+def _zim_of(tmp_path: Path, name: str) -> str:
+    return str(next((tmp_path / name).rglob("*.zim")))
+
+
+def test_cold_pages_of_many_archives_leave_every_other_route_its_threads(tmp_path: Path) -> None:
+    """Four pages of four archives that are not open, asked for at once, a route pool of four
+    threads: two are given the time (half the pool) and keep it through the page; the other two
+    are told to come back after one read's time. While the two build their pages (open 1.5 s,
+    lookups 2.7 s), health, a search, a page and a recording (a range) of an archive that is open,
+    a map sheet's pyramid and a tile are each answered in their usual time, and a third slow page
+    (an archive open by now, unread) is refused more time: the cap holds for the whole page.
+
+    (A page given up on is still built in its thread, as before the time was kept: the threads a
+    slow page holds are the same with and without it. What the time given changes is who is
+    answered, so the one late page here comes after the other routes, not with them.)"""
+    from urllib.parse import quote
+
+    pool = SlowPool(workers=1, max_open=8, timeout=READ)
+    app = _library_app(tmp_path, pool, _settings(cache_dir=tmp_path / "cache"))
+    assert pool.warm(_zim_of(tmp_path, "open")) is not None
+    nas = library_of(app).nas
+    sheet = f"/v1/files/{quote('wsp:' + _MAPS + '/sheet', safe='')}"
+    asset = f"/v1/assets/open/{SAMPLE_GEN_2}/media/song.mp3"
+
+    async def scenario() -> None:
+        async with local_async_client(app) as c:
+            r = await c.get(sheet + "/tiles.json")  # the tile worker is up, as in a server that served one
+            assert r.status_code == 200, r.text
+            template = r.json()["url_template"]
+            tile = template.replace("{z}", "0").replace("{x}", "0").replace("{y}", "0")
+
+            async def get(url: str, delay: float = 0.0, **kw: Any) -> tuple[int, float, str]:
+                await asyncio.sleep(delay)
+                t0 = time.monotonic()
+                r = await c.get(url, **kw)
+                code = r.json()["error"]["code"] if r.status_code == 503 else ""
+                return r.status_code, time.monotonic() - t0, code
+
+            patient_at_lookups: list[int] = []
+
+            async def look() -> None:
+                await asyncio.sleep(OPEN + 1.0)  # both pages are at their lookups
+                patient_at_lookups.append(nas.patient)
+
+            cold = [get(document_href(f"wsp:cold{n}/A/Page")) for n in range(4)]
+            others = [
+                get(url, delay, **kw)
+                for delay in (1.0, OPEN + 0.8)  # while the archives open, and while the pages are built
+                for url, kw in [
+                    ("/v1/health", {}),
+                    ("/v1/search?q=http&limit=3", {}),
+                    (document_href("wsp:open/A/Quick"), {}),
+                    (asset, {"headers": {"Range": "bytes=100-199"}}),
+                    (sheet + "/tiles.json", {}),
+                    (tile, {}),
+                ]
+            ]
+            # cold2 is open by now (its refused request started the open), and unread.
+            third = [get(document_href("wsp:cold2/A/Long"), OPEN + 1.4)]
+            got = await asyncio.gather(*cold, *others, *third, look())
+            first, rest, late = got[:4], got[4:16], got[16:17]
+            assert sorted(s for s, _, _ in first) == [200, 200, 503, 503], first
+            assert all(took < READ + 0.6 for s, took, _ in first if s == 503), first
+            assert all(took >= OPEN + 2 * ROUTE for s, took, _ in first if s == 200), first
+            assert patient_at_lookups == [2], "half the pool, through the page"
+            assert [s for s, _, _ in rest] == [200, 200, 200, 206, 200, 200] * 2, rest
+            assert all(took < ROUTE for _, took, _ in rest), rest
+            assert [(s, code) for s, _, code in late] == [(503, "timeout")], late
+            assert all(took < ROUTE + 0.6 for _, took, _ in late), late
+            deadline = time.monotonic() + 20  # the late page is built to its end in its thread
+            while nas.admitted and time.monotonic() < deadline:
+                await asyncio.sleep(0.05)
+            assert (nas.patience_granted, nas.patience_refused) == (2, 3)
+            assert (nas.patient, nas.admitted) == (0, 0)
+
+    try:
+        asyncio.run(scenario())
+    finally:
+        library_of(app).close()
+        pool.close()
+
+
+@pytest.mark.parametrize("phase", ["opening", "lookups"])
+def test_a_storage_that_goes_away_ends_a_first_read_at_once_whatever_it_was_given(
+    tmp_path: Path, phase: str
+) -> None:
+    """729306f's rule over the whole of the time given: the share goes away (the watch says so)
+    while the request waits for its archive to open, or while its page is at its lookups. Either
+    way it is answered 503 within the usual deadline of that moment: never at the end of the time
+    given (120 s + 20 s in the server; 6 s of open or 6 s of lookups here)."""
+
+    class Pool(SlowPool):
+        open_seconds = 6.0 if phase == "opening" else OPEN
+
+    pool = Pool(workers=1, max_open=8, timeout=READ)
+    app = _library_app(tmp_path, pool, _settings(), cold=1)
+    lib = library_of(app)
+    lib.storage.roots = (tmp_path,)
+    away_at = 0.5 if phase == "opening" else OPEN + 1.0
+
+    async def scenario() -> None:
+        async with local_async_client(app) as c:
+            assert lib.storage.look() is True
+            t0 = time.monotonic()
+            request = asyncio.ensure_future(c.get(document_href("wsp:cold0/A/Long")))
+            await asyncio.sleep(away_at)
+            assert (lib.nas.patient, request.done()) == (1, False), "given the time, and using it"
+            lib.storage.roots = (tmp_path / "gone",)
+            assert lib.storage.look() is False  # as the storage watch does, every 15 s
+            r = await request
+            took = time.monotonic() - t0
+            assert r.status_code == 503, r.text[:200]
+            assert r.headers["Retry-After"] == "5"
+            # One look a second at the storage (GONE_EVERY), then what is left of the usual deadline.
+            assert took < away_at + 1.0 + ROUTE + 0.5, took
+            assert lib.nas.patient == 0
+            r = await c.get("/v1/health")
+            assert (r.status_code, r.json()["storage"]) == (200, "unreachable")
+
+    try:
+        asyncio.run(scenario())
+    finally:
+        lib.close()
+        pool.close()
+
+
+def test_a_reader_who_leaves_while_the_page_is_built_gives_the_place_back(tmp_path: Path) -> None:
+    """The archive is open and the page is at its lookups, on the time it was given: the reader
+    closes the connection. The place among the patient is free within a look (a second), not
+    when the page is done, and the thread when its build is."""
+    pool = SlowPool(workers=1, max_open=8, timeout=READ)
+    app = _library_app(tmp_path, pool, _settings(), cold=1)
+    nas = library_of(app).nas
+    href = document_href("wsp:cold0/A/Long")  # 60 pictures: 12 s of lookups
+
+    async def scenario() -> None:
+        left = asyncio.Event()
+        asked = 0
+
+        async def receive() -> dict[str, Any]:
+            nonlocal asked
+            asked += 1
+            if asked == 1:
+                return {"type": "http.request", "body": b"", "more_body": False}
+            await left.wait()
+            return {"type": "http.disconnect"}
+
+        async def send(message: dict[str, Any]) -> None:
+            pass
+
+        scope = {
+            "type": "http",
+            "asgi": {"version": "3.0"},
+            "http_version": "1.1",
+            "method": "GET",
+            "scheme": "http",
+            "path": href.replace("%3A", ":").replace("%2F", "/"),
+            "raw_path": href.encode(),
+            "query_string": b"",
+            "root_path": "",
+            "headers": [(b"host", b"127.0.0.1")],
+            "client": ("127.0.0.1", 50000),
+            "server": ("127.0.0.1", 80),
+        }
+        request = asyncio.ensure_future(app(scope, receive, send))
+        await asyncio.sleep(OPEN + 2 * ROUTE)  # past the open and the usual deadline: at its lookups
+        assert (nas.patient, nas.left, request.done()) == (1, 0, False)
+        left.set()
+        t0 = time.monotonic()
+        while nas.patient:
+            assert time.monotonic() - t0 < 2.0, "the place among the patient is given back"
+            await asyncio.sleep(0.02)
+        await request
+        assert time.monotonic() - t0 < 2.0
+        assert nas.left == 1
+        async with local_async_client(app) as c:  # and another reader is given the time meanwhile
+            r = await c.get(document_href("wsp:cold0/A/Page"))
+            assert r.status_code == 200, r.text[:200]
+
+    try:
+        asyncio.run(scenario())
+    finally:
+        library_of(app).close()
+        pool.close()
+
+
+def test_the_opener_at_the_start_and_a_reader_wait_on_one_open_in_the_archives_own_worker(
+    tmp_path: Path,
+) -> None:
+    """The archives opened at the start are opened through the reader's pool: in the worker that
+    owns the file, never in the server's process, and a reader who asks for a page of one meanwhile
+    waits for what is left of that open, not for an open of their own."""
+    pool = SlowPool(workers=2, max_open=8, timeout=READ)
+    app = _library_app(tmp_path, pool, _settings(), cold=1)
+    zim = library_of(app).zim
+    assert zim is not None
+    file = _zim_of(tmp_path, "cold0")
+    opened: list[bool | None] = []
+    opener = threading.Thread(target=lambda: opened.append(zim.open_landing("cold0", SAMPLE_GEN_2)))
+    try:
+        with local_client(app) as c:
+            opener.start()
+            time.sleep(1.0)
+            t0 = time.monotonic()
+            r = c.get(document_href("wsp:cold0/A/Quick"))
+            took = time.monotonic() - t0
+            assert r.status_code == 200, r.text[:200]
+            assert took < OPEN - 0.1, "what was left of the opener's open (0.5 s) and the page's reads"
+            opener.join(5)
+            assert opened == [True]
+            stats = pool.stats()
+            owner = pool.worker_for(file)
+            assert cast(list[int], stats["opened"])[owner] == 1
+            workers = cast(list[dict[str, Any]], stats["workers"])
+            assert workers[owner]["deaths"] == 0
+            assert workers[1 - owner]["pid"] is None, "no other worker was started for it"
+    finally:
+        library_of(app).close()
+        pool.close()
+
+
+def test_an_open_under_way_at_the_start_ends_at_once_when_the_server_stops(tmp_path: Path) -> None:
+    """A restart while the first archives are being opened: the reader is closed under the opener,
+    whose open ends there and then (it waits up to 15 minutes for one otherwise)."""
+
+    class Pool(SlowPool):
+        open_seconds = 20.0
+
+    pool = Pool(workers=1, max_open=8, timeout=READ)
+    app = _library_app(tmp_path, pool, _settings(), cold=1)
+    zim = library_of(app).zim
+    assert zim is not None
+    opened: list[bool | None] = []
+    opener = threading.Thread(
+        target=lambda: opened.append(zim.open_landing("cold0", SAMPLE_GEN_2)), daemon=True
+    )
+    opener.start()
+    time.sleep(0.5)
+    t0 = time.monotonic()
+    library_of(app).close()
+    opener.join(5)
+    assert not opener.is_alive()
+    assert time.monotonic() - t0 < 4.0, "the worker is given two seconds, then killed"
+    assert opened == [False]

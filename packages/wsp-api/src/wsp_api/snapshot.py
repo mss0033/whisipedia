@@ -390,7 +390,8 @@ class LibraryState:
         :meth:`_find_homes` opens them as before. ``seed``: that snapshot. A source given a new
         generation while the server was down has its old archive opened here (the kept snapshot
         knows no other) and its new one by :meth:`_find_homes`: share time lost, nothing else. A
-        stop is seen between two archives; the thread is a daemon's and holds nothing."""
+        stop is seen between two archives, and ends the open under way without a line in the log
+        (the reader is closed under it); the thread is a daemon's and holds nothing."""
         opener = getattr(self.home_finder, "open_landing", None)
         if seed is None or not callable(opener):
             return 0
@@ -408,8 +409,15 @@ class LibraryState:
             try:
                 done = opener(spec.id, cur.generation_id)
             except Exception as exc:  # a share that went away under it: the next snapshot's opener tries
+                if self._stopped.is_set():
+                    break
                 log.warning("could not open %s/%s after the start: %s", spec.id, cur.generation_id, exc)
                 continue
+            if self._stopped.is_set():
+                # The server stopped during the open and closed the reader under it (:meth:`stop`
+                # comes first): "not open" is the stop's doing, and a restart must not log an
+                # archive that does not open (verification of D1b, 2026-12-03).
+                break
             took = time.monotonic() - started
             # A warning so that it is seen: the server's log shows warnings and up, and this line is
             # how a restart tells that its largest archives were open before a reader asked.

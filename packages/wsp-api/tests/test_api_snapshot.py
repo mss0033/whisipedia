@@ -540,3 +540,45 @@ def test_an_archive_that_does_not_open_at_the_start_does_not_stop_the_others(
     with caplog.at_level("WARNING", logger="wsp_api.snapshot"):
         assert state.open_first(state.core.peek()) == 0
     assert [source for source, _ in finder.calls] == zims
+
+
+def test_a_stop_while_an_archive_is_being_opened_at_the_start_says_nothing(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Verification of D1b: a restart during the first opens closes the reader under the opener,
+    which answers "not open" (or raises). That is the stop, not an archive that does not open: no
+    line in the log, and the next archive is not tried."""
+    for result in (False, RuntimeError("ZIM reader closed")):
+        state, finder, zims, building = _rendered_with_zims(2)
+        building.set()
+        opening = threading.Event()
+        closed = threading.Event()
+
+        def open_landing(
+            source_id: str,
+            generation_id: str,
+            finder: _Opens = finder,
+            result: bool | Exception = result,
+            opening: threading.Event = opening,
+            closed: threading.Event = closed,
+        ) -> bool | None:
+            finder.calls.append((source_id, generation_id))
+            opening.set()
+            closed.wait(5)
+            if isinstance(result, Exception):
+                raise result
+            return result
+
+        finder.open_landing = open_landing  # type: ignore[method-assign]
+        done: list[int] = []
+        caplog.clear()
+        with caplog.at_level("WARNING", logger="wsp_api.snapshot"):
+            opener = threading.Thread(target=lambda s=state, d=done: d.append(s.open_first(s.core.peek())))
+            opener.start()
+            assert opening.wait(5)
+            state.stop()
+            closed.set()
+            opener.join(5)
+        assert done == [0]
+        assert [source for source, _ in finder.calls] == zims[:1]
+        assert caplog.messages == []
