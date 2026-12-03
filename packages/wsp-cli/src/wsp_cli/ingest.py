@@ -86,7 +86,7 @@ from wsp_core.model import Checksum, Generation, SourceSpec, SourceStatus
 from wsp_core.ports import Ctx, Fetcher
 from wsp_vault.atomic import IntegrityError
 from wsp_vault.docs import write_library_docs
-from wsp_vault.manifest import ManifestEntry
+from wsp_vault.manifest import MANIFEST_NAME, ManifestEntry
 from wsp_vault.vault import ADOPTING_SUFFIX, FileVault, VaultError, read_staging
 
 ARXIV_SOURCE = "arxiv"
@@ -885,6 +885,15 @@ class Ingestor:
         recorded file is in staging (and nothing unrecorded is), and that each still has its
         recorded size. A recorded file removed between slices is seen sooner than that, by the
         listing: it is MISSING in the plan and the version is not offered for adoption at all.
+        Two states the seal does not cover, both left by a seal that signed and then stopped. A
+        signed manifest already in staging beside the record, which it takes as it is: the sizes are
+        asked for here then (:meth:`_check_sizes_under_a_manifest`). And a signed manifest in staging
+        with the record gone (the seal removed it and was refused the move to the library): nothing
+        is recorded, so every file goes to the vault, which hashes it again and records what it
+        finds. A file cut short in between fails there when the plan gives a checksum for it; with
+        none, the short bytes are recorded, the old manifest no longer matches the record, and a new
+        one is written and signed over them. That one is older than the listings (the same before
+        f03718a) and is left open.
 
         Files are taken in order of cost: new ones, then recorded ones whose incoming copy came back
         (both copies hashed). A verified file replaces a different one staged by an interrupted
@@ -925,8 +934,11 @@ class Ingestor:
                 and _record_answers(entry, f.checksums)
             )
 
-        rest = [f for f in vp.files if not adopted(f)]
-        known = len(vp.files) - len(rest)
+        taken: list[FilePlan] = []  # adopted by an earlier run: not handed to the vault again
+        rest: list[FilePlan] = []
+        for f in vp.files:
+            (taken if adopted(f) else rest).append(f)
+        known = len(taken)
         rest.sort(key=lambda f: 2 if f.target.relpath in record else 1)  # stable: plan order within
         by_rel = {f.target.relpath: f for f in rest}
         stopped = False
@@ -991,7 +1003,34 @@ class Ingestor:
             vp.status, vp.reason = VersionStatus.YIELDED, f"stopped after {self.max_seconds:.0f} s"
             self._say(f"  yielded after {self.max_seconds:.0f} s; run again to continue")
             return False
+        if taken:
+            self._check_sizes_under_a_manifest(staging, taken, record)
         return True
+
+    def _check_sizes_under_a_manifest(
+        self, staging: Path, taken: Sequence[FilePlan], record: Mapping[str, ManifestEntry]
+    ) -> None:
+        """The recorded size of every file in ``taken`` (adopted by an earlier run, not handed to the
+        vault by this one), asked of the share, when staging already holds a ``MANIFEST.json``.
+
+        The seal checks every recorded size only when it writes the manifest. A seal that stopped
+        after signing, with the staging record still there (the share refused the record's removal,
+        the last step; or the run was killed before it), leaves a manifest the next seal takes as it
+        is when it lists the recorded files with the recorded digests: no size is asked for again
+        (``FileVault._staged_manifest_current``). The vault's per-file check in ``adopt_many`` stood
+        in front of that seal in every run; without it a file cut short in between was sealed under
+        a manifest that gives its old size (2026-12-02 verification). One call for the manifest's
+        name per sealing run of a resumed version, and one per file only in that state. Each call is
+        tried again by itself when the share refuses it: a refusal at the last file does not ask for
+        every size before it again."""
+        what = f"check the staged sizes of {staging.parent.name}/{staging.name}"
+        if not nasretry.retrying(what, (staging / MANIFEST_NAME).exists):
+            return
+        for f in taken:
+            rel = f.target.relpath
+            staged = staging / rel
+            if nasretry.retrying(what, lambda staged=staged: staged.stat().st_size) != record[rel].size:
+                raise VaultError(f"{rel}: size changed since ingest")
 
     def _ingest_arxiv(self, vp: ArxivSnapshotPlan) -> bool:
         """Seal every ready chunk of an arXiv snapshot as its own part generation."""

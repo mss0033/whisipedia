@@ -769,3 +769,324 @@ def test_the_text_report_does_not_count_a_waiting_file_done_before_it_was_looked
     assert f"{8 - staged} waiting, not looked at yet" in out.getvalue()
     as_json = report.versions[0].to_json()
     assert (as_json["verifiable"], as_json["unverifiable"]) == (staged, 0)
+
+
+# --- verification of 2026-12-02 (third reader) -------------------------------------------------------
+
+
+def test_a_sealed_version_is_planned_without_asking_for_its_files_by_name(
+    vault: FileVault, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Every later run plans every sealed version of its source again. Its files are known from the
+    two listings; a copy fetched after the seal is still seen, by the listing of ``_incoming``."""
+    names = download(vault, 12)
+    report, _ = run_slice(vault, monkeypatch)
+    assert statuses(report) == [VersionStatus.INGESTED]
+    with calls_by_name(monkeypatch) as seen:
+        report, _ = run_slice(vault, monkeypatch)
+    (vp,) = report.versions
+    assert (vp.status, vp.count(FileState.STAGED)) == (VersionStatus.SEALED, 12)
+    assert not set(seen) & set(names)  # before: three calls by name for each file of a sealed version
+    (vault.root / "_incoming" / SID / VERSION / names[4]).write_bytes(body(4))
+    with calls_by_name(monkeypatch) as seen:
+        report, _ = run_slice(vault, monkeypatch)
+    (vp,) = report.versions
+    assert vp.status is VersionStatus.FAILED
+    assert "1 file(s) in _incoming were fetched after" in vp.reason
+    assert set(seen) & set(names) == {names[4]}
+
+
+def test_a_staged_file_with_no_checksum_cut_short_between_slices_is_not_recorded_short_and_sealed(
+    vault: FileVault, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A file the plan gives no checksum for, adopted by one slice and cut short in staging before
+    the next. Before: the slice saw the size differ from the record, read the file back, had nothing
+    to verify the three bytes against, recorded them and sealed them. The record of what was adopted
+    now stands, and the seal refuses the file that no longer has its size."""
+    download(vault, 4)
+    add_target(vault, "aa-unverifiable.bin", b"0123456789", checksum=False, first=True)
+    report, _ = run_slice(vault, monkeypatch, 2)
+    assert statuses(report) == [VersionStatus.YIELDED]
+    assert "aa-unverifiable.bin" in recorded(vault)
+    staged = staging(vault) / "upstream" / "aa-unverifiable.bin"
+    staged.write_bytes(b"cut")
+    report, _ = run_slice(vault, monkeypatch)
+    (vp,) = report.versions
+    assert not sealed(vault)  # before: ingested, three bytes signed as the document
+    assert vp.status is VersionStatus.FAILED
+    assert "upstream/aa-unverifiable.bin: size changed since ingest" in vp.reason
+    record = json.loads((staging(vault) / STAGING_RECORD).read_bytes())
+    assert record["upstream/aa-unverifiable.bin"]["size"] == 10  # what was adopted, not what is left
+    assert len(record) == 5  # the other files were adopted all the same
+
+
+def seal_that_signs_and_stops(vault: FileVault, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A full run whose seal wrote and signed the manifest, and was then refused the removal of the
+    staging record (its last step before the move to the library): both are left in staging."""
+    real = Path.unlink
+    refused: list[Path] = []
+
+    def unlink(self: Path, missing_ok: bool = False) -> None:
+        if self.name == STAGING_RECORD and not refused:
+            refused.append(self)
+            raise OSError(errno.EIO, "the share refused")
+        real(self, missing_ok=missing_ok)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "unlink", unlink)
+        report, _ = run_slice(vault, monkeypatch)
+    assert statuses(report) == [VersionStatus.FAILED]
+    assert refused
+    assert not sealed(vault)
+    left = {p.name for p in staging(vault).iterdir()}
+    assert {"MANIFEST.json", "MANIFEST.json.sig", STAGING_RECORD} <= left
+
+
+@pytest.mark.parametrize("checksum", [True, False])
+def test_a_file_cut_short_after_a_seal_that_signed_and_stopped_is_not_sealed(
+    vault: FileVault, monkeypatch: pytest.MonkeyPatch, checksum: bool
+) -> None:
+    """The seal asks for every recorded size when it writes the manifest; a signed manifest it finds
+    in staging, listing what the record lists, it takes as it is. The vault's per-file check stood
+    in front of that in every run. With every file taken as adopted from the record and the listing,
+    nothing asked for a size again: the short file was moved to the library under a manifest that
+    gives its old size (2026-12-02 verification). The ingest asks, in that state only."""
+    download(vault, 5)
+    add_target(vault, "aa-cut.bin", b"0123456789", checksum=checksum, first=True)
+    seal_that_signs_and_stops(vault, monkeypatch)
+    (staging(vault) / "upstream" / "aa-cut.bin").write_bytes(b"cut")
+    report, _ = run_slice(vault, monkeypatch)
+    (vp,) = report.versions
+    assert not sealed(vault)
+    assert vp.status is VersionStatus.FAILED
+    assert "VaultError: upstream/aa-cut.bin: size changed since ingest" in vp.reason
+
+
+def test_a_file_that_grew_after_a_seal_that_signed_and_stopped_is_not_sealed(
+    vault: FileVault, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The recorded size is the only size that passes: bytes added to a file are a change as bytes
+    cut from it are."""
+    download(vault, 5)
+    add_target(vault, "aa-grown.bin", b"0123456789", checksum=False, first=True)
+    seal_that_signs_and_stops(vault, monkeypatch)
+    (staging(vault) / "upstream" / "aa-grown.bin").write_bytes(b"0123456789 and more")
+    report, _ = run_slice(vault, monkeypatch)
+    (vp,) = report.versions
+    assert not sealed(vault)
+    assert vp.status is VersionStatus.FAILED
+    assert "VaultError: upstream/aa-grown.bin: size changed since ingest" in vp.reason
+
+
+def test_a_resumed_run_that_reaches_the_seal_asks_for_no_adopted_file_by_name(
+    vault: FileVault, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The ordinary last slice: some files adopted by an earlier one, no manifest in staging yet.
+    Up to the seal, which asks for every size itself, the files adopted before cost no call."""
+    names = download(vault, 12)
+    report, _ = run_slice(vault, monkeypatch, 8)
+    assert statuses(report) == [VersionStatus.YIELDED]
+    earlier = recorded(vault)
+    assert earlier
+    real = vault.seal
+    before_seal: Counter[str] = Counter()
+
+    with calls_by_name(monkeypatch) as seen:
+
+        def seal(*args: Any, **kw: Any) -> Any:
+            before_seal.update(seen)
+            return real(*args, **kw)
+
+        monkeypatch.setattr(vault, "seal", seal)
+        report, _ = run_slice(vault, monkeypatch)
+    assert statuses(report) == [VersionStatus.INGESTED]
+    assert not set(before_seal) & earlier
+    assert set(before_seal) & set(names) == set(names) - earlier  # the new ones were, as they must be
+    assert len(vault.manifest(SID, VERSION).data) == 12
+
+
+def test_a_seal_that_signed_and_stopped_is_finished_by_the_next_run_for_one_call_a_file(
+    vault: FileVault, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Nothing wrong with the files: the next run seals. Its size check costs one call per file, and
+    only in that state (a run that merely resumes asks for no adopted file, see the test above)."""
+    names = download(vault, 6)
+    seal_that_signs_and_stops(vault, monkeypatch)
+    real = vault.seal
+    before_seal: Counter[str] = Counter()
+
+    with calls_by_name(monkeypatch) as seen:
+
+        def seal(*args: Any, **kw: Any) -> Any:
+            before_seal.update(seen)
+            return real(*args, **kw)
+
+        monkeypatch.setattr(vault, "seal", seal)
+        report, _ = run_slice(vault, monkeypatch)
+    assert statuses(report) == [VersionStatus.INGESTED]
+    assert [before_seal[name] for name in names] == [1] * 6
+    assert len(vault.manifest(SID, VERSION).data) == 6
+
+
+class _Dropped:
+    """A listing of a directory without some of its names (a share that answers short), usable as
+    ``os.scandir``'s result is: iterated, with or without ``with``."""
+
+    def __init__(self, entries: list[os.DirEntry[str]]) -> None:
+        self._entries = entries
+
+    def __enter__(self) -> Iterator[os.DirEntry[str]]:
+        return iter(self._entries)
+
+    def __exit__(self, *exc: object) -> None:
+        return None
+
+    def __iter__(self) -> Iterator[os.DirEntry[str]]:
+        return iter(self._entries)
+
+    def close(self) -> None:
+        return None
+
+
+def listed_short(monkeypatch: pytest.MonkeyPatch, folder: Path, dropped: set[str], times: int) -> None:
+    """The next ``times`` listings of ``folder`` come back without the names in ``dropped``."""
+    real = os.scandir
+    left = [times]
+
+    def scandir(path: Any) -> Any:
+        if Path(path) != folder or left[0] <= 0:
+            return real(path)
+        left[0] -= 1
+        with real(path) as entries:
+            return _Dropped([e for e in entries if e.name not in dropped])
+
+    monkeypatch.setattr(os, "scandir", scandir)
+
+
+def test_a_short_listing_of_staging_never_makes_an_adopted_file_missing_or_adopted_twice(
+    vault: FileVault, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The share lists the staging directory without half of the adopted files (and, another time,
+    lists nothing at all): each name not listed is asked for, is there, and is taken as staged. No
+    file is reported missing, none is read again, the record is what it was, the version is sealed."""
+    from wsp_vault import vault as vault_mod
+    from wsp_vault.atomic import readback as real_readback
+
+    names = download(vault, 12)
+    report, _ = run_slice(vault, monkeypatch, 8)
+    assert statuses(report) == [VersionStatus.YIELDED]
+    adopted = recorded(vault)
+    record = (staging(vault) / STAGING_RECORD).read_bytes()
+    unlisted = set(sorted(adopted)[::2])
+    for dropped in (unlisted, adopted):
+        with monkeypatch.context() as patch:
+            listed_short(patch, staging(vault) / "upstream", dropped, times=1)
+            with calls_by_name(patch) as seen:
+                dry = Ingestor(vault, [spec(OBJECTS)], out=io.StringIO()).run(
+                    source_id=SID, version=VERSION, dry_run=True
+                )
+        (vp,) = dry.versions
+        assert (vp.status, vp.count(FileState.MISSING)) == (VersionStatus.READY, 0)
+        assert vp.count(FileState.STAGED) == len(adopted)
+        assert set(seen) & adopted == dropped  # asked for by name: exactly those the listing left out
+    hashed: list[str] = []
+
+    def readback(target: Path, **kw: Any) -> Any:
+        hashed.append(target.name.removesuffix(ADOPTING_SUFFIX))
+        return real_readback(target, **kw)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(vault_mod, "readback", readback)
+        listed_short(patch, staging(vault) / "upstream", unlisted, times=1)
+        report, _ = run_slice(vault, patch, 1)
+    assert statuses(report) == [VersionStatus.YIELDED]
+    assert not set(hashed) & adopted
+    after = json.loads((staging(vault) / STAGING_RECORD).read_bytes())
+    assert {rel: after[rel] for rel in json.loads(record)} == json.loads(record)
+    report, _ = run_slice(vault, monkeypatch)
+    assert statuses(report) == [VersionStatus.INGESTED]
+    assert len(vault.manifest(SID, VERSION).data) == len(names)
+
+
+def test_a_short_listing_that_hides_an_adopting_leftover_is_caught_by_the_seal(
+    vault: FileVault, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A recorded file with an ``.adopting`` leftover beside it, and a listing of staging that drops
+    the leftover's name: the file is taken as adopted (a listing is all that is asked), but the
+    seal looks for leftovers itself and signs nothing. The next run, listed whole, finishes it."""
+    names = download(vault, 6)
+    report, _ = run_slice(vault, monkeypatch, 3)
+    assert statuses(report) == [VersionStatus.YIELDED]
+    name = sorted(recorded(vault))[0]
+    upstream = staging(vault) / "upstream"
+    (upstream / (name + ADOPTING_SUFFIX)).write_bytes(body(names.index(name)))
+    with monkeypatch.context() as patch:
+        listed_short(patch, upstream, {name + ADOPTING_SUFFIX}, times=1)  # the plan's listing
+        report, _ = run_slice(vault, patch)
+    (vp,) = report.versions
+    assert vp.status is VersionStatus.FAILED
+    assert "interrupted adoption(s) in staging" in vp.reason
+    assert not sealed(vault)
+    report, _ = run_slice(vault, monkeypatch)
+    assert statuses(report) == [VersionStatus.INGESTED]
+    assert not list(vault.library_path(SID, VERSION).rglob(f"*{ADOPTING_SUFFIX}"))
+
+
+def test_a_listing_the_share_refuses_fails_the_run_and_is_not_taken_for_an_empty_folder(
+    vault: FileVault, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """EIO from the listing of staging, in the middle of it: tried again, and the run goes on. Refused
+    every time: the run ends on that error. Nothing is planned from half a listing, nothing is
+    reported missing, the record is not touched."""
+    from wsp_core import nasretry
+
+    download(vault, 8)
+    report, _ = run_slice(vault, monkeypatch, 4)
+    assert statuses(report) == [VersionStatus.YIELDED]
+    record = (staging(vault) / STAGING_RECORD).read_bytes()
+    upstream = staging(vault) / "upstream"
+    real = os.scandir
+    refusals = [0]
+    asked = [0]
+
+    class Refusing:
+        def __init__(self, path: Any) -> None:
+            self._path = path
+
+        def __enter__(self) -> Iterator[os.DirEntry[str]]:
+            with real(self._path) as entries:
+                for n, entry in enumerate(entries):
+                    if n == 2 and refusals[0] > 0:
+                        refusals[0] -= 1
+                        raise OSError(errno.EIO, "the share went away while listing")
+                    yield entry
+
+        def __exit__(self, *exc: object) -> None:
+            return None
+
+    def scandir(path: Any) -> Any:
+        if Path(path) != upstream:
+            return real(path)
+        asked[0] += 1
+        return Refusing(path)
+
+    def no_wait(seconds: float) -> None:
+        del seconds
+
+    defaults = {"sleep": no_wait, "transient": nasretry.is_transient}
+    monkeypatch.setattr(nasretry.retrying, "__kwdefaults__", defaults)
+    ing = Ingestor(vault, [spec(OBJECTS)], out=io.StringIO(), max_seconds=3600)
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "scandir", scandir)
+        refusals[0] = 1_000
+        with pytest.raises(OSError, match="went away while listing"):
+            ing.plan(SID, VERSION, lazy=True)
+        assert asked[0] == nasretry.TRIES
+        assert (staging(vault) / STAGING_RECORD).read_bytes() == record
+        refusals[0] = 1
+        plan = ing.plan(SID, VERSION, lazy=True)
+    (vp,) = plan.versions
+    assert (vp.status, vp.count(FileState.MISSING)) == (VersionStatus.READY, 0)
+    assert vp.count(FileState.STAGED) == len(recorded(vault))
+    report, _ = run_slice(vault, monkeypatch)
+    assert statuses(report) == [VersionStatus.INGESTED]

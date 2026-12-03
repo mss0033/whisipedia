@@ -137,6 +137,15 @@ one-hour slices, 134 of which adopted nothing. What is checked where:
   the file is `missing`, the version is not complete (exit 4) and nothing is sealed.
 * The seal, unchanged, refuses a staging directory that does not hold exactly the recorded files, or
   a recorded file whose size changed, and signs nothing then (exit 1).
+  It makes both checks when it writes the manifest. A seal that signed and then stopped with the
+  staging record still there (the share refused the record's removal) leaves a manifest the next
+  seal takes as it is: in that state the ingest asks for the size of every file it took as adopted,
+  one call each, before it seals (`size changed since ingest`, exit 1).
+  **Left open, and older than this change:** a seal that signed, removed the staging record and was
+  then refused the move to the library leaves a manifest and no record. The next run hashes every
+  staged file again and records what it finds. A file cut short in between fails that run when the
+  plan gives a checksum for it; a file with no checksum is recorded short, and a new manifest is
+  signed over the short bytes (the old one, which gives the right size, is replaced).
 * **Later than before:** a staged file cut short after it was adopted. Each slice used to ask for
   every recorded file's size and failed at once; a listing gives names, not sizes, and a size is one
   call per file. It is now found only by the seal, after the remaining slices have run: the version
