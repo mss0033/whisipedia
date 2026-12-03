@@ -416,7 +416,7 @@ def test_the_levels_cut_from_the_preview_never_render_the_pdf(
 
 def test_a_sheet_is_looked_up_once_for_all_its_tiles(lab: Lab, monkeypatch: pytest.MonkeyPatch) -> None:
     opened: list[str] = []
-    real_info = tileroutes.page_info
+    real_info = tilerender.page_info
 
     def counted(path: str, ident: str, docs: tilerender.Documents) -> tilerender.PageInfo:
         opened.append(path)
@@ -449,7 +449,7 @@ def test_tiles_are_made_one_at_a_time_and_refused_beyond_the_queue(
     running = 0
     most = 0
     lock = threading.Lock()
-    real = tileroutes.render
+    real = tilerender.render
 
     def slow(job: TileJob, docs: tilerender.Documents) -> bytes:
         nonlocal running, most
@@ -497,7 +497,7 @@ def test_a_sheet_opened_cold_by_many_tiles_at_once_is_previewed_once(
     lab: Lab, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     renders: list[str] = []
-    real = tileroutes.pdf_preview
+    real = tilerender.pdf_preview
 
     def counted(path: str, ident: str, docs: tilerender.Documents) -> bytes:
         renders.append(path)
@@ -521,7 +521,7 @@ def test_a_sheet_opened_cold_by_many_tiles_at_once_is_previewed_once(
 def test_a_read_that_failed_is_not_remembered_as_a_file_without_tiles(
     lab: Lab, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    real = tileroutes.page_info
+    real = tilerender.page_info
     failures: list[Exception] = [
         tilerender.SourceUnavailable("OSError"),
         RenderFailed("unreadable PDF: Failed to load document (PDFium: File access error)."),

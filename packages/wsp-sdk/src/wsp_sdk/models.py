@@ -211,6 +211,16 @@ class OriginalFile(_Wire):
     inline: bool
     preview_url: str | None = None
     archive_url: str | None = None
+    tiles_url: str | None = None
+
+
+class TilePyramid(_Wire):
+    width: int
+    height: int
+    tile_size: int
+    levels: int
+    dpi: float
+    url_template: str
 
 
 class ArchiveMember(_Wire):

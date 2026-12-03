@@ -3,6 +3,16 @@
 All notable changes are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
+### Added: deep zoom for map sheets (2026-12-03)
+* A scanned map sheet (a one-page PDF of a maps source) is served as a pyramid of 512 pixel tiles, up
+  to the scan's own detail (576 dpi): `GET /v1/files/{doc_id}/tiles.json` and
+  `/v1/files/{doc_id}/tiles/{z}/{x}/{y}.jpg`; the document's `original.tiles_url` says when. The
+  Navigator's "Zoom into this sheet" opens its own pan and zoom view (no new dependency).
+* Tiles and PDF previews are drawn in one worker process with a memory limit (`[api] tile_workers`,
+  `tile_memory_mb`), a tile at a time; beyond a short queue a request is answered 503 with
+  `Retry-After`. Previews and tiles are kept on local disk under one bound (`[api] tile_cache_mb`,
+  5 GB by default), the sheet used longest ago out first.
+* SDK: `OriginalFile.tiles_url` and `TilePyramid`.
 ### Changed: search language, low confidence, suggestions, "did you mean" (2026-11-13)
 * `/v1/suggest` without `lang` now prefers English pages (it mixed the editions); send `lang=mul` for
   the mixed order. Well-known titles come before merely short ones, what is typed in full leads, and
