@@ -163,6 +163,10 @@ def test_the_wait_for_an_archive_to_open_is_set_in_the_config() -> None:
     """2026-12-02: the setting existed in the API and no config key reached it."""
     lay = bootstrap.layout()
     assert bootstrap.serve_settings({}, lay).zim_cold_timeout_seconds == 120.0
+    # The server lets idle readers go and trims its heap on a timer; an in-process app never does.
+    assert bootstrap.serve_settings({}, lay).memory_keep_seconds == 300.0
+    assert bootstrap.serve_settings({"api": {"memory_keep_seconds": 0}}, lay).memory_keep_seconds == 0
+    assert bootstrap.api_settings({}, lay).memory_keep_seconds == 0
     cfg = {"api": {"zim_cold_timeout_seconds": 45}}
     assert bootstrap.serve_settings(cfg, lay).zim_cold_timeout_seconds == 45.0
     assert (

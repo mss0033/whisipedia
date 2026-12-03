@@ -151,6 +151,7 @@ def create_app(services: Services, settings: ApiSettings | None = None) -> FastA
     memory.start_tracing_from_env()  # WSP_DIAG_TRACEMALLOC: where Python memory goes (/v1/system/memory)
     lib = Library(services, settings)
     storage = lib.storage
+    keeper = memory.keeper_for(services, every=settings.memory_keep_seconds)
 
     @contextlib.asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncGenerator[None]:
@@ -158,9 +159,11 @@ def create_app(services: Services, settings: ApiSettings | None = None) -> FastA
             storage.start()
             lib.state.start()
             threading.Thread(target=_warm_search, args=(services,), name="search-warm", daemon=True).start()
+            keeper.start()  # idle readers let go, the heap trimmed (wsp_api.memory.Keeper)
         try:
             yield
         finally:
+            keeper.stop()
             storage.stop()
             lib.close()
 
@@ -616,9 +619,11 @@ def _v1(lib: Library, settings: ApiSettings) -> APIRouter:
 
     @r.get("/system/memory", tags=["system"])
     async def system_memory() -> dict[str, Any]:
-        """Where the API's memory is (wsp_api.memory): process, glibc heap, Arrow, open readers,
+        """Where the API's memory is (wsp_api.memory): process, glibc heap, Arrow, open readers, the
+        resident memory by kind of mapping, the cgroup, the worker processes, threads and open files,
         Python objects (allocation sites when started with WSP_DIAG_TRACEMALLOC)."""
-        return await state.run(lambda: memory.report(s))
+        # In a worker thread always: it walks the process's page tables and every live object.
+        return await asyncio.to_thread(memory.report, s)
 
     @r.post("/system/memory/trim", tags=["system"])
     async def system_memory_trim() -> dict[str, Any]:

@@ -197,7 +197,9 @@ def serve_settings(cfg: Mapping[str, Any], lay: Layout, *, static_dir: Path | No
     ``nas_queue`` (32), ``nas_timeout_seconds`` (20), ``slow_request_seconds`` (2), ``cache_dir``
     (local disk), ``tile_workers`` (1: map-sheet tiles are made in a worker process; 0: in the server
     itself, which then has no memory limit on a hostile PDF), ``tile_memory_mb`` (1536: that worker's
-    limit). ``tile_cache_mb`` (5120: map previews and tiles kept under ``cache_dir``, the least
+    limit), ``memory_keep_seconds`` (300: how often readers idle for a quarter of an hour are let go
+    and the heap's free memory is given back, ``wsp_api.memory.Keeper``; 0: never).
+    ``tile_cache_mb`` (5120: map previews and tiles kept under ``cache_dir``, the least
     recently used out first) is read by the in-process CLI too, which shares the directory."""
     api = section(cfg, "api")
     base = api_settings(cfg, lay, static_dir=static_dir)
@@ -214,6 +216,7 @@ def serve_settings(cfg: Mapping[str, Any], lay: Layout, *, static_dir: Path | No
         nas_queue=int(_number(api, "nas_queue", 32)),
         nas_timeout_seconds=_number(api, "nas_timeout_seconds", 20.0),
         slow_request_seconds=_number(api, "slow_request_seconds", 2.0),
+        memory_keep_seconds=_number(api, "memory_keep_seconds", 300.0),
     )
 
 

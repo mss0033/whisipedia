@@ -19,8 +19,19 @@ WorkingDirectory=@REPO@
 EnvironmentFile=-%h/.config/whisipedia/whisipedia.env
 Environment=PYTHONUNBUFFERED=1
 # Fewer glibc malloc arenas: a long-lived threaded server otherwise keeps freed memory in per-thread
-# arenas and its resident size creeps up over hours.
+# arenas and its resident size creeps up over hours. Two arenas still kept 0.7-1.1 GB free in half
+# the runs of 2026-11 (free_kept_mb in the memory log): the API trims them itself (see below).
 Environment=MALLOC_ARENA_MAX=2
+# Arrow allocates from glibc, not from its own mimalloc. mimalloc kept what the Parquet reads had
+# used: 0.9 GB resident in its 1 GiB arenas with 28 MB allocated (smaps of the API, 2026-11-10), and
+# in a load test of the document store (2026-12-03: 1,500 search pages and reads over 40 sources)
+# 81 MB resident for 21 MB allocated and still growing, 60 MB of it kept with nothing allocated,
+# against a flat 70 MB in all with glibc, which the API's own trim gives back. Same run time.
+# It leans on that trim ([api] memory_keep_seconds, 300 by default; with 0 nothing gives glibc's
+# free memory back) and is one short test: read the memory log again some days after a restart
+# (maps.anon_gib_reservations must stay near 0, glibc.free_kept_mb must not climb), and take this
+# line out if the anonymous memory is not lower than before.
+Environment=ARROW_DEFAULT_MEMORY_POOL=system
 Environment=WSP_CONFIG_DIR=@CONFIG_DIR@
 ExecStart=@REPO@/.venv/bin/wsp --config-dir @CONFIG_DIR@ serve --host 127.0.0.1 --port 8737
 Restart=on-failure
@@ -33,10 +44,19 @@ IPAddressAllow=localhost
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 # Interactive: outside the background slice, with its own ceiling (caches are bounded; a leak
 # must restart the API, not stall the desktop). MemoryHigh only throttles, so whisipedia-api-health.timer
-# restarts an API that stops answering. Steady state ~2.5-3 GB, most of it the CUDA runtime and models.
-# File pages of the memory-mapped search index are charged here too: a ceiling near the anonymous
-# footprint (~2.5 GB) evicted the index between queries and every search faulted it back (cold
-# searches 12-20 s against 7-12 s with room for the cache; 2026-10-13). Only anonymous memory grows.
+# restarts an API that stops answering.
+# Anonymous memory, measured (memory log 2026-10-23..12-03, smaps 2026-12-03): 2.0-2.9 GB right after
+# a start, 4.3-5.6 GB one to three days later, then flat. It is not the CUDA runtime, as this comment
+# said: the CUDA and torch libraries are 0.2 GB resident, 25 MB of it anonymous. It is glibc's heap
+# (1.4 GB in use at a start, 2.1-2.7 GB once the caches have filled to their bounds, and up to 1.1 GB
+# more kept free: fragmentation), Arrow's mimalloc arenas and Python's small-object arenas (0.8 GB
+# at a start, about 2 GB later). The API now gives idle readers and free heap back on a timer
+# ([api] memory_keep_seconds, wsp_api.memory.Keeper); GET /v1/system/memory says where the rest is.
+# File pages of the memory-mapped search index are charged here too (4-5 GB when warm): a ceiling
+# near the anonymous footprint (~2.5 GB) evicted the index between queries and every search faulted
+# it back (cold searches 12-20 s against 7-12 s with room for the cache; 2026-10-13). They are
+# reclaimable; only anonymous memory grows. The two ZIM workers are in this cgroup as well
+# (0.1-0.5 GB each, nearly all mapped archive pages).
 MemoryHigh=10G
 MemoryMax=12G
 MemorySwapMax=512M
