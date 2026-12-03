@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { originalPanel } from '../src/pages/document.ts';
 
 const base = (path: string) => `http://lib.test${path}`;
@@ -16,6 +16,7 @@ describe('original file panel', () => {
           inline: true,
           preview_url: null,
           archive_url: null,
+          tiles_url: null,
         },
       },
       base,
@@ -45,6 +46,7 @@ describe('original file panel', () => {
           inline: true,
           preview_url: null,
           archive_url: null,
+          tiles_url: null,
         },
       },
       base,
@@ -72,6 +74,7 @@ describe('original file panel', () => {
         inline: false,
         preview_url: '/v1/files/x/preview',
         archive_url: null,
+        tiles_url: null,
       },
     })!;
     expect(el.querySelector('iframe')).toBeNull();
@@ -92,6 +95,7 @@ describe('original file panel', () => {
         inline: false,
         preview_url: null,
         archive_url: null,
+        tiles_url: null,
       },
     })!;
     expect(el.querySelector('a[target="_blank"]')).toBeNull();
@@ -110,6 +114,7 @@ describe('original file panel', () => {
         inline: false,
         preview_url: null,
         archive_url: null,
+        tiles_url: null,
       },
     })!;
     expect(el.textContent).not.toContain('cannot show');
@@ -127,6 +132,7 @@ describe('original file panel', () => {
         inline: true,
         preview_url: '/v1/files/m/preview',
         archive_url: null,
+        tiles_url: null,
       },
     })!;
     expect(el.querySelector('iframe')).toBeNull();
@@ -145,6 +151,7 @@ describe('original file panel', () => {
         inline: true,
         preview_url: '/v1/files/cp8/preview',
         archive_url: null,
+        tiles_url: null,
       },
     })!;
     el.querySelector<HTMLButtonElement>('button.original-show')!.click();
@@ -164,10 +171,173 @@ describe('original file panel', () => {
         inline: true,
         preview_url: '/v1/files/p/preview',
         archive_url: null,
+        tiles_url: null,
       },
     })!;
     expect(el.querySelector('iframe')).toBeNull();
     expect(el.querySelector('img')!.getAttribute('src')).toBe('/v1/files/p/preview');
+  });
+});
+
+describe('a map sheet with a tile pyramid', () => {
+  const sheet = (tiles: string | null, text = 'HI Puako 349899 1928 62500 geo.') => ({
+    title: 'HI Puako 1928',
+    kind: 'maps' as const,
+    text,
+    original: {
+      url: '/v1/files/p',
+      name: 'HI_Puako.pdf',
+      media_type: 'application/pdf',
+      inline: true,
+      preview_url: '/v1/files/p/preview',
+      archive_url: null,
+      tiles_url: tiles,
+    },
+  });
+  const page = (life = new AbortController()) => ({ life: life.signal, sourceId: 'usgs-topo' });
+  const settled = async (el: HTMLElement) => {
+    await vi.waitFor(() =>
+      expect(el.querySelector('.original-zoom-note')!.textContent).not.toBe('Opening the sheet…'),
+    );
+  };
+  afterEach(() => vi.unstubAllGlobals());
+
+  it('shows the preview at once and offers to zoom into it', () => {
+    const el = originalPanel(sheet('/v1/files/p/tiles.json'), base, undefined, undefined, page())!;
+    expect(el.querySelector('a.original-preview img')!.getAttribute('src')).toBe(
+      'http://lib.test/v1/files/p/preview',
+    );
+    expect(el.querySelector('button.original-zoom')!.textContent).toBe('Zoom into this sheet');
+    expect(el.querySelector('canvas')).toBeNull();
+    // The note is a live region in the page from the start, empty.
+    const note = el.querySelector('.original-zoom-note')!;
+    expect(note.getAttribute('role')).toBe('status');
+    expect(note.textContent).toBe('');
+  });
+
+  it('makes no offer without tiles, for a book among the maps, or without a page to end with', () => {
+    expect(
+      originalPanel(sheet(null), base, undefined, undefined, page())!.querySelector('button'),
+    ).toBeNull();
+    const book = sheet('/v1/files/p/tiles.json', 'Chapter 1. General information. '.repeat(200));
+    const el = originalPanel(book, base, undefined, undefined, page())!;
+    expect(el.querySelector('button.original-zoom')).toBeNull();
+    expect(el.querySelector('button.original-show')).not.toBeNull();
+    expect(
+      originalPanel(sheet('/v1/files/p/tiles.json'), base)!.querySelector('button.original-zoom'),
+    ).toBeNull();
+  });
+
+  it('says so when the file turns out to have no tiles, and keeps the preview', async () => {
+    const asked: string[] = [];
+    vi.stubGlobal('fetch', async (url: string) => {
+      asked.push(url);
+      return new Response('{"error":{"code":"no_tiles"}}', { status: 404 });
+    });
+    const el = originalPanel(sheet('/v1/files/p/tiles.json'), base, undefined, undefined, page())!;
+    document.body.append(el);
+    const open = el.querySelector<HTMLButtonElement>('button.original-zoom')!;
+    open.focus();
+    open.click();
+    expect(el.querySelector('.original-zoom-note')!.textContent).toBe('Opening the sheet…');
+    await settled(el);
+    expect(asked).toEqual(['http://lib.test/v1/files/p/tiles.json']);
+    expect(el.querySelector('.original-zoom-note')!.textContent).toMatch(/no closer view/);
+    expect(el.querySelector('a.original-preview img')).not.toBeNull();
+    // Nothing to press again: the button is gone and the keyboard is on the sentence.
+    expect(el.querySelector('button.original-zoom')).toBeNull();
+    expect(document.activeElement).toBe(el.querySelector('.original-zoom-offer'));
+    el.remove();
+  });
+
+  it('keeps the offer when the library is only busy', async () => {
+    vi.stubGlobal('fetch', async () => new Response('busy', { status: 503 }));
+    const el = originalPanel(sheet('/v1/files/p/tiles.json'), base, undefined, undefined, page())!;
+    const open = el.querySelector<HTMLButtonElement>('button.original-zoom')!;
+    open.click();
+    await settled(el);
+    expect(el.querySelector('.original-zoom-note')!.textContent).toMatch(
+      /busy or cannot be reached/,
+    );
+    expect(el.querySelector('button.original-zoom')).toBe(open);
+  });
+
+  it('tells a broken description apart from a busy library and from no tiles, and leaves a trace', async () => {
+    const warned = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    // Tiles from another site's address are not a pyramid of ours.
+    let answer = Response.json({
+      width: 5000,
+      height: 6100,
+      tile_size: 512,
+      levels: 5,
+      dpi: 576,
+      url_template: 'https://elsewhere.example/{z}/{x}/{y}.jpg',
+    });
+    vi.stubGlobal('fetch', async () => answer);
+    let el = originalPanel(sheet('/v1/files/p/tiles.json'), base, undefined, undefined, page())!;
+    el.querySelector<HTMLButtonElement>('button.original-zoom')!.click();
+    await settled(el);
+    const said = el.querySelector('.original-zoom-note')!.textContent;
+    expect(said).toMatch(/describes this sheet in a way this view does not accept/);
+    expect(el.querySelector('canvas')).toBeNull();
+    expect(el.querySelector('a.original-preview img')).not.toBeNull();
+    expect(warned).toHaveBeenCalledTimes(1);
+    expect(String(warned.mock.calls[0]![0])).toContain('/v1/files/p/tiles.json');
+
+    // An answer that is not JSON at all: another sentence, another line.
+    answer = new Response('<html>502 Bad Gateway</html>', { status: 200 });
+    el = originalPanel(sheet('/v1/files/p/tiles.json'), base, undefined, undefined, page())!;
+    el.querySelector<HTMLButtonElement>('button.original-zoom')!.click();
+    await settled(el);
+    const other = el.querySelector('.original-zoom-note')!.textContent;
+    expect(other).toMatch(/description of this sheet could not be read/);
+    expect(other).not.toBe(said);
+    expect(el.querySelector('a.original-preview img')).not.toBeNull();
+    expect(warned).toHaveBeenCalledTimes(2);
+    expect(String(warned.mock.calls[1]![0])).toContain('not JSON');
+    warned.mockRestore();
+  });
+
+  it('fetches nothing for a pyramid address that is not a sheet’s tiles.json of this library', async () => {
+    const warned = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const fetched = vi.fn(async () => new Response('{}'));
+    vi.stubGlobal('fetch', fetched);
+    for (const hostile of [
+      '/\\evil.example/tiles.json',
+      '//evil.example/v1/files/p/tiles.json',
+      'https://evil.example/v1/files/p/tiles.json',
+      '/v1/files/p/../../admin/tiles.json',
+      '/v1/sources',
+    ]) {
+      // With the library on the page's own origin, as it is served.
+      const el = originalPanel(sheet(hostile), (path) => path, undefined, undefined, page())!;
+      el.querySelector<HTMLButtonElement>('button.original-zoom')!.click();
+      await settled(el);
+      expect(el.querySelector('.original-zoom-note')!.textContent, hostile).toMatch(
+        /in a way this view does not accept/,
+      );
+      expect(el.querySelector('a.original-preview img')).not.toBeNull();
+    }
+    expect(fetched).not.toHaveBeenCalled();
+    expect(warned).toHaveBeenCalledTimes(5);
+    warned.mockRestore();
+  });
+
+  it('does nothing once the page has ended', () => {
+    const life = new AbortController();
+    const fetched = vi.fn();
+    vi.stubGlobal('fetch', fetched);
+    const el = originalPanel(
+      sheet('/v1/files/p/tiles.json'),
+      base,
+      undefined,
+      undefined,
+      page(life),
+    )!;
+    life.abort();
+    el.querySelector<HTMLButtonElement>('button.original-zoom')!.click();
+    expect(el.querySelector('.original-zoom-note')!.textContent).toBe('');
+    expect(fetched).not.toHaveBeenCalled();
   });
 });
 

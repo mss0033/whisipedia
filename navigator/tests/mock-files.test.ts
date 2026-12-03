@@ -1,7 +1,18 @@
 // @vitest-environment node
 import { readFileSync } from 'node:fs';
+import { inflateSync } from 'node:zlib';
 import { describe, expect, it } from 'vitest';
-import { fileBinary, PDF_FILE_CSP, PDF_ORIGINALS, parseRange, toneWav } from '../mock/files.ts';
+import {
+  fileBinary,
+  PDF_FILE_CSP,
+  PDF_ORIGINALS,
+  parseRange,
+  SHEETS,
+  sheetLevels,
+  sheetTileColour,
+  toneWav,
+} from '../mock/files.ts';
+import { levelSize, parsePyramid, tilePath, tileRect } from '../src/zoom/maths.ts';
 
 const STORED = '/v1/files/wsp%3Aopenstax%2Fpdf-harbours';
 
@@ -118,5 +129,91 @@ describe('the mock serves PDFs as the API does', () => {
     expect(parseRange('bytes=9-5', 100)).toBeNull();
     expect(parseRange('bytes=-', 100)).toBeNull();
     expect(parseRange('items=0-1', 100)).toBeNull();
+  });
+});
+
+describe('the mock serves a map sheet’s tiles as the API does', () => {
+  const ID = 'wsp%3Ausgs-topo%2FHI_Puako_349899_1928_62500';
+  const get = (rest: string, search = '?v=mock') =>
+    fileBinary(`/v1/files/${ID}/${rest}`, undefined, search)!;
+  const json = (rest: string) => JSON.parse(get(rest).body!.toString('utf8'));
+  /** A PNG's size and the colour of its middle pixel (8-bit RGB, rows unfiltered). */
+  const png = (bytes: Buffer) => {
+    expect(bytes.subarray(1, 4).toString('latin1')).toBe('PNG');
+    const width = bytes.readUInt32BE(16);
+    const height = bytes.readUInt32BE(20);
+    const length = bytes.readUInt32BE(33);
+    const raw = inflateSync(bytes.subarray(41, 41 + length));
+    const at = Math.floor(height / 2) * (width * 3 + 1) + 1 + Math.floor(width / 2) * 3;
+    return { width, height, middle: [raw[at], raw[at + 1], raw[at + 2]] };
+  };
+
+  it('describes the pyramid as the view reads it', () => {
+    const answer = get('tiles.json');
+    expect(answer.status).toBe(200);
+    expect(answer.headers['Content-Type']).toMatch(/^application\/json/);
+    const p = parsePyramid(json('tiles.json'), `/v1/files/${ID}/tiles.json`)!;
+    expect(p).toMatchObject({ width: 5000, height: 6100, tileSize: 512, levels: 5, dpi: 576 });
+    expect(sheetLevels(9432, 11448)).toBe(6); // a real sheet's count, by the API's rule
+    expect(sheetLevels(512, 512)).toBe(1);
+    expect(levelSize(p, 0).w).toBeLessThanOrEqual(512);
+    expect(tilePath(p, { z: 4, x: 9, y: 11 })).toBe(`/v1/files/${ID}/tiles/4/9/11.jpg?v=mock`);
+  });
+
+  it('sends each tile as a picture of its own colour, the last column and row narrower', () => {
+    const p = parsePyramid(json('tiles.json'), `/v1/files/${ID}/tiles.json`)!;
+    for (const t of [
+      { z: 0, x: 0, y: 0 },
+      { z: 2, x: 1, y: 2 },
+      { z: 4, x: 9, y: 11 },
+    ]) {
+      const answer = get(`tiles/${t.z}/${t.x}/${t.y}.jpg`);
+      expect(answer.status).toBe(200);
+      expect(answer.headers['Content-Type']).toBe('image/png'); // what the bytes are
+      expect(answer.headers['Cache-Control']).toBe('private, max-age=604800');
+      expect(answer.headers.ETag).toMatch(/^".+"$/);
+      const picture = png(answer.body!);
+      const level = levelSize(p, t.z);
+      expect(picture.width).toBe(Math.min(512, level.w - t.x * 512));
+      expect(picture.height).toBe(Math.min(512, level.h - t.y * 512));
+      expect(picture.middle).toEqual(sheetTileColour(t.z, t.x, t.y));
+      expect(tileRect(p, t)).not.toBeNull();
+    }
+    expect(png(get('tiles/4/9/11.jpg').body!)).toMatchObject({ width: 392, height: 468 });
+    expect(png(get('preview').body!)).toMatchObject({ width: 410, height: 500 });
+    expect(get('preview').headers['Content-Type']).toBe('image/png');
+  });
+
+  it('answers 404 outside the pyramid and 422 for an address that is no tile’s', () => {
+    for (const outside of ['5/0/0', '4/10/0', '4/0/12', '0/1/0', '9/0/0']) {
+      const answer = get(`tiles/${outside}.jpg`);
+      expect(answer.status, outside).toBe(404);
+      expect(JSON.parse(answer.body!.toString()).error.code).toBe('no_tile');
+    }
+    // The address as the pyramid gave it, version and all: without it, or with another, no tile.
+    expect(get('tiles/0/0/0.jpg').status).toBe(200);
+    expect(get('tiles/0/0/0.jpg', '').status).toBe(404);
+    expect(get('tiles/0/0/0.jpg', '?v=older').status).toBe(404);
+    for (const malformed of [
+      '4/x/0.jpg',
+      '4/01/0.jpg',
+      '10/0/0.jpg',
+      '4/0/100.jpg',
+      '4/0/0.png',
+      '4/-1/0.jpg',
+      '4/0.jpg',
+    ])
+      expect(get(`tiles/${malformed}`).status, malformed).toBe(422);
+  });
+
+  it('answers 404 no_tiles for a file that is not a one-page sheet, which still has a preview', () => {
+    const other = 'wsp%3Ausgs-topo%2FHI_Kohala_349880_1913_62500';
+    expect(SHEETS[decodeURIComponent(other)]).toBeNull();
+    const answer = fileBinary(`/v1/files/${other}/tiles.json`, undefined)!;
+    expect(answer.status).toBe(404);
+    expect(JSON.parse(answer.body!.toString()).error.code).toBe('no_tiles');
+    expect(fileBinary(`/v1/files/${other}/preview`, undefined)!.status).toBe(200);
+    // A document that is no sheet at all is not this route's.
+    expect(fileBinary('/v1/files/wsp%3Aopenstax%2Fpdf-harbours/tiles.json', undefined)).toBeNull();
   });
 });

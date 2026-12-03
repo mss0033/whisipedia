@@ -22,6 +22,7 @@ const original = {
   inline: true,
   preview_url: null,
   archive_url: null,
+  tiles_url: null,
 };
 
 beforeEach(() => {

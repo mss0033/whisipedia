@@ -350,6 +350,21 @@ export const SOURCES: FixtureSource[] = [
     related: ['wikidata', 'wikipedia-en-zim'],
   },
   {
+    id: 'usgs-topo',
+    name: 'USGS Historical Topographic Maps',
+    publisher: 'US Geological Survey',
+    kind: 'maps',
+    domain: ['maps'],
+    license: 'Public domain',
+    tier: 'T1',
+    description: 'Scanned topographic map sheets of the United States, 1884 to 2006.',
+    doc_count: 178_316,
+    bytes: 2.1e12,
+    as_of: T('2026-11-20'),
+    health: 'ok',
+    related: ['osm-planet'],
+  },
+  {
     id: 'us-code',
     name: 'United States Code',
     publisher: 'Office of the Law Revision Counsel',
@@ -886,6 +901,7 @@ property of some one or other of their daughters.
       inline: true,
       preview_url: null,
       archive_url: null,
+      tiles_url: null,
     },
   },
   {
@@ -913,6 +929,7 @@ property of some one or other of their daughters.
       inline: true,
       preview_url: null,
       archive_url: null,
+      tiles_url: null,
     },
   },
   {
@@ -1253,6 +1270,7 @@ Status of this Memo
       inline: true,
       preview_url: null,
       archive_url: null,
+      tiles_url: null,
     },
   },
   {
@@ -1281,6 +1299,7 @@ Status of this Memo
       inline: true,
       preview_url: null,
       archive_url: null,
+      tiles_url: null,
     },
   },
   {
@@ -1309,6 +1328,7 @@ Status of this Memo
       inline: true,
       preview_url: null,
       archive_url: null,
+      tiles_url: null,
     },
   },
   {
@@ -1331,6 +1351,7 @@ Status of this Memo
       inline: true,
       preview_url: null,
       archive_url: null,
+      tiles_url: null,
     },
   },
   {
@@ -1353,6 +1374,7 @@ Status of this Memo
       inline: true,
       preview_url: null,
       archive_url: null,
+      tiles_url: null,
     },
   },
   {
@@ -1480,6 +1502,66 @@ Status of this Memo
     links: [{ href: 'wsp:wikidata/Q597', target: null }],
     entities: ['Q597'],
     aliases: ['map of lisbon', 'lisbon map'],
+  },
+  {
+    // A scanned map sheet with a tile pyramid (mock/files.ts `SHEETS` makes the tiles): the sheet
+    // view, e2e/zoom.spec.ts. Its text is the catalog line, as for a real USGS sheet.
+    source_id: 'usgs-topo',
+    native_id: 'HI_Puako_349899_1928_62500',
+    title: 'Puako, Hawaii, 1928 (sheet fixture)',
+    kind: 'maps',
+    lang: 'en',
+    license: 'Public domain',
+    url_native: 'https://ngmdb.usgs.gov/topoview/HI_Puako_349899_1928_62500',
+    format: 'text',
+    versions: [
+      {
+        revision: '1',
+        timestamp: T('2026-11-20'),
+        text: 'HI Puako 349899 1928 62500 geo. US Geological Survey, scale 1:62,500.',
+      },
+    ],
+    links: [],
+    entities: [],
+    original: {
+      url: '/v1/files/wsp%3Ausgs-topo%2FHI_Puako_349899_1928_62500',
+      name: 'HI_Puako_349899_1928_62500_geo.pdf',
+      media_type: 'application/pdf',
+      inline: true,
+      preview_url: '/v1/files/wsp%3Ausgs-topo%2FHI_Puako_349899_1928_62500/preview',
+      archive_url: null,
+      tiles_url: '/v1/files/wsp%3Ausgs-topo%2FHI_Puako_349899_1928_62500/tiles.json',
+    },
+  },
+  {
+    // A sheet whose file turns out not to be one page: the library offered tiles, and its
+    // tiles.json answers 404 `no_tiles`. The preview is all a reader gets, and is told so.
+    source_id: 'usgs-topo',
+    native_id: 'HI_Kohala_349880_1913_62500',
+    title: 'Kohala, Hawaii, 1913 (sheet fixture without tiles)',
+    kind: 'maps',
+    lang: 'en',
+    license: 'Public domain',
+    url_native: 'https://ngmdb.usgs.gov/topoview/HI_Kohala_349880_1913_62500',
+    format: 'text',
+    versions: [
+      {
+        revision: '1',
+        timestamp: T('2026-11-20'),
+        text: 'HI Kohala 349880 1913 62500 geo. US Geological Survey, scale 1:62,500.',
+      },
+    ],
+    links: [],
+    entities: [],
+    original: {
+      url: '/v1/files/wsp%3Ausgs-topo%2FHI_Kohala_349880_1913_62500',
+      name: 'HI_Kohala_349880_1913_62500_geo.pdf',
+      media_type: 'application/pdf',
+      inline: true,
+      preview_url: '/v1/files/wsp%3Ausgs-topo%2FHI_Kohala_349880_1913_62500/preview',
+      archive_url: null,
+      tiles_url: '/v1/files/wsp%3Ausgs-topo%2FHI_Kohala_349880_1913_62500/tiles.json',
+    },
   },
 ];
 

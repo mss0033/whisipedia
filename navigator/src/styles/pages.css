@@ -951,6 +951,15 @@
   height: auto;
   border: 1px solid var(--rule);
 }
+/* The offer to zoom into a map sheet, under its preview (zoom/mount.ts). */
+.original-zoom-offer {
+  margin: 4px 0;
+  font-family: var(--ui-font);
+}
+/* Focus parked on the sentence that took the button's place needs no ring of its own. */
+.original-zoom-offer:focus {
+  outline: none;
+}
 .original-text-heading {
   margin-top: 14px;
   font-size: 1.05rem;

@@ -12,8 +12,13 @@
  * - `/v1/assets/<source>/<generation>/<path>/<name>` for the recordings of mock/fixtures/media and
  *   the ones made here (`MEDIA`): a tone as a WAV, a short WebM film, captions, and a file that is
  *   no recording under a recording's name. With ranges, as above.
+ * - `/v1/files/<doc id>/tiles.json`, `/v1/files/<doc id>/tiles/<z>/<x>/<y>.jpg` and
+ *   `/v1/files/<doc id>/preview` for the map sheets of `SHEETS`: the tile pyramid the sheet view
+ *   (src/zoom) reads, with the API's bounds and answers (API/tileroutes.py). The pictures are made
+ *   here, each tile one flat colour that says which tile it is.
  */
 import { readFileSync } from 'node:fs';
+import { deflateSync } from 'node:zlib';
 
 const fixture = (name: string): Buffer =>
   readFileSync(new URL(`./fixtures/pdf/${name}`, import.meta.url));
@@ -192,12 +197,191 @@ export function parseRange(header: string, size: number): [number, number] | nul
   return start <= end && start < size ? [start, end] : null;
 }
 
+// ------------------------------ map sheets (the sheet view) ------------------------------
+
+export const SHEET_TILE = 512;
+/** The version every tile address of the mock carries (`?v=`), as the API's carry the file's. */
+export const SHEET_VERSION = 'mock';
+
+/**
+ * The mock's map sheets by document id: the pixels of the scan at full detail, or null for a file
+ * that has a preview but turns out not to be a one-page sheet (its tiles.json answers 404
+ * `no_tiles`). 5000 by 6100 pixels is five levels, the largest ten tiles by twelve with a narrow
+ * last column (392 pixels) and row (468).
+ */
+export const SHEETS: Readonly<
+  Record<string, { width: number; height: number; dpi: number } | null>
+> = {
+  'wsp:usgs-topo/HI_Puako_349899_1928_62500': { width: 5000, height: 6100, dpi: 576 },
+  'wsp:usgs-topo/HI_Kohala_349880_1913_62500': null,
+};
+
+/** How many levels a sheet has: level 0 is the first that fits one tile (API/tiles.py). */
+export function sheetLevels(width: number, height: number): number {
+  let levels = 1;
+  while (Math.max(width, height) > SHEET_TILE * 2 ** (levels - 1)) levels += 1;
+  return levels;
+}
+
+/** The colour of tile `z`/`x`/`y`: different for every tile, so a test that reads a pixel of the
+ * view knows which tile was drawn there. */
+export function sheetTileColour(z: number, x: number, y: number): [number, number, number] {
+  return [60 + 35 * z, 40 + 20 * x, 40 + 16 * y];
+}
+
+/** The preview's colour: a tile's is never this. */
+export const SHEET_PREVIEW_COLOUR: [number, number, number] = [222, 204, 160];
+
+const CRC = new Uint32Array(256).map((_, n) => {
+  let c = n;
+  for (let k = 0; k < 8; k += 1) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+  return c >>> 0;
+});
+
+function pngChunk(type: string, data: Buffer): Buffer {
+  const body = Buffer.concat([Buffer.from(type, 'latin1'), data]);
+  let crc = 0xffffffff;
+  for (const byte of body) crc = CRC[(crc ^ byte) & 0xff]! ^ (crc >>> 8);
+  const out = Buffer.alloc(body.length + 8);
+  out.writeUInt32BE(data.length, 0);
+  body.copy(out, 4);
+  out.writeUInt32BE((crc ^ 0xffffffff) >>> 0, body.length + 4);
+  return out;
+}
+
+/**
+ * A PNG of one colour with a darker line round its edge (so tiles can be told apart by eye): 8-bit
+ * RGB, every row unfiltered. A 512 pixel tile is under 2 kB. The API's tiles are JPEGs; the view
+ * decodes whatever picture it is sent, and the mock says honestly what it sends (`image/png`).
+ */
+export function flatPng(width: number, height: number, rgb: readonly number[], edge = 3): Buffer {
+  const dark = rgb.map((v) => Math.round(v * 0.6));
+  const raw = Buffer.alloc((width * 3 + 1) * height);
+  for (let y = 0; y < height; y += 1) {
+    const row = y * (width * 3 + 1) + 1; // after the row's filter byte (0: none)
+    for (let x = 0; x < width; x += 1) {
+      const onEdge = x < edge || y < edge || x >= width - edge || y >= height - edge;
+      const c = onEdge ? dark : rgb;
+      raw[row + x * 3] = c[0]!;
+      raw[row + x * 3 + 1] = c[1]!;
+      raw[row + x * 3 + 2] = c[2]!;
+    }
+  }
+  const head = Buffer.alloc(13);
+  head.writeUInt32BE(width, 0);
+  head.writeUInt32BE(height, 4);
+  head.set([8, 2, 0, 0, 0], 8); // 8 bits a channel, RGB, no interlace
+  return Buffer.concat([
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    pngChunk('IHDR', head),
+    pngChunk('IDAT', deflateSync(raw)),
+    pngChunk('IEND', Buffer.alloc(0)),
+  ]);
+}
+
+const jsonAnswer = (status: number, json: unknown, headers: Record<string, string> = {}) => ({
+  status,
+  headers: {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Cache-Control': 'no-store',
+    ...headers,
+  },
+  body: Buffer.from(JSON.stringify(json), 'utf8'),
+});
+const apiError = (status: number, code: string, message: string) =>
+  jsonAnswer(status, { error: { code, message } });
+
+/** The pictures made so far, by address: a tile is drawn once. */
+const sheetPictures = new Map<string, Buffer>();
+
+/**
+ * The answer for a map sheet's pyramid, one of its tiles or its preview; null when the path is none
+ * of those or the document is not one of `SHEETS`. As the API: a level is the sheet halved and
+ * rounded up, the last column and row are narrower, a tile outside the pyramid is 404 `no_tile`,
+ * and a level, column or row that is not a plain number of one or two digits is 422. `search` is
+ * the request's query (`?v=…`). Simpler than
+ * the API: never busy (a spec that needs a 503 routes one in), and no 304 for a held tile.
+ */
+export function sheetAnswer(pathname: string, search = ''): FileAnswer | null {
+  const m = /^\/v1\/files\/([^/]+)\/(preview|tiles\.json|tiles\/(.+))$/.exec(pathname);
+  if (!m) return null;
+  let id: string;
+  try {
+    id = decodeURIComponent(m[1]!);
+  } catch {
+    return null;
+  }
+  if (!Object.hasOwn(SHEETS, id)) return null;
+  const sheet = SHEETS[id]!;
+  const picture = (key: string, make: () => Buffer, headers: Record<string, string>) => {
+    let bytes = sheetPictures.get(key);
+    if (!bytes) {
+      bytes = make();
+      sheetPictures.set(key, bytes);
+    }
+    return {
+      status: 200,
+      headers: { 'Content-Type': 'image/png', 'Content-Length': String(bytes.length), ...headers },
+      body: bytes,
+    };
+  };
+  if (m[2] === 'preview')
+    return picture('preview', () => flatPng(410, 500, SHEET_PREVIEW_COLOUR, 6), {
+      'Cache-Control': 'private, max-age=86400',
+    });
+  if (!sheet) return apiError(404, 'no_tiles', 'only a one-page map sheet has tiles');
+  const levels = sheetLevels(sheet.width, sheet.height);
+  if (m[2] === 'tiles.json')
+    return jsonAnswer(
+      200,
+      {
+        width: sheet.width,
+        height: sheet.height,
+        tile_size: SHEET_TILE,
+        levels,
+        dpi: sheet.dpi,
+        url_template: `/v1/files/${m[1]}/tiles/{z}/{x}/{y}.jpg?v=${SHEET_VERSION}`,
+      },
+      { 'Cache-Control': 'private, max-age=86400' },
+    );
+  const tile = /^([0-9])\/(0|[1-9][0-9]?)\/(0|[1-9][0-9]?)\.jpg$/.exec(m[3] ?? '');
+  if (!tile) return apiError(422, 'invalid_request', 'not a tile address');
+  const [z, x, y] = [Number(tile[1]), Number(tile[2]), Number(tile[3])];
+  const by = 2 ** (levels - 1 - z);
+  const w = Math.ceil(sheet.width / by);
+  const h = Math.ceil(sheet.height / by);
+  if (z >= levels || x * SHEET_TILE >= w || y * SHEET_TILE >= h)
+    return apiError(404, 'no_tile', 'the sheet has no such tile');
+  // The address the pyramid gave, whole: its version too. (The API answers any version with the
+  // tile of the file it has now; the mock is stricter, so a view that rebuilt the address itself
+  // or kept one from an older description gets nothing.)
+  if (new URLSearchParams(search).get('v') !== SHEET_VERSION)
+    return apiError(404, 'no_tile', 'the sheet has no tile of that version');
+  const key = `${z}/${x}/${y}`;
+  return picture(
+    key,
+    () =>
+      flatPng(
+        Math.min(SHEET_TILE, w - x * SHEET_TILE),
+        Math.min(SHEET_TILE, h - y * SHEET_TILE),
+        sheetTileColour(z, x, y),
+      ),
+    { 'Cache-Control': 'private, max-age=604800', ETag: `"mock-${key}"` },
+  );
+}
+
 /**
  * The answer for a GET of a stored PDF, or null when the path is not one. Where the mock is simpler
  * than the API: several ranges in one request get 416 (Starlette answers them as multipart), and it
  * is never busy (a spec that needs a 503 routes one in).
  */
-export function fileBinary(pathname: string, range: string | undefined): FileAnswer | null {
+export function fileBinary(
+  pathname: string,
+  range: string | undefined,
+  search = '',
+): FileAnswer | null {
+  const sheet = sheetAnswer(pathname, search);
+  if (sheet) return sheet;
   const stored = /^\/v1\/files\/([^/]+)$/.exec(pathname);
   if (stored) {
     let id: string;
@@ -206,7 +390,8 @@ export function fileBinary(pathname: string, range: string | undefined): FileAns
     } catch {
       return null;
     }
-    const name = PDF_ORIGINALS[id];
+    // A map sheet's own file: any PDF serves, the sheet view never reads the file itself.
+    const name = Object.hasOwn(SHEETS, id) ? 'outline.pdf' : PDF_ORIGINALS[id];
     if (!name) return null;
     // Starlette's FileResponse: ranges, and its own validator.
     return sliced(fixture(name), range, PDF_HEADERS);

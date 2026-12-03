@@ -23,6 +23,7 @@ try {
 
 const result = checkBundle(
   paths.map((p) => ({ rel: relative(DIST, p).split(sep).join('/'), buf: readFileSync(p) })),
+  { whole: true },
 );
 console.log(report(result));
 if (result.errors.length) {

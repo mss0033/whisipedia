@@ -1,7 +1,13 @@
 // @vitest-environment node
 import { describe, expect, it } from 'vitest';
-// @ts-expect-error a plain .mjs script without types
-import { checkBundle, onDemandClass, PDF_BUDGET } from '../scripts/bundle-rules.mjs';
+import {
+  checkBundle,
+  onDemandClass,
+  PDF_BUDGET,
+  report,
+  ZOOM_BUDGET,
+  // @ts-expect-error a plain .mjs script without types
+} from '../scripts/bundle-rules.mjs';
 
 type File = { rel: string; buf: Buffer };
 const file = (rel: string, text: string): File => ({ rel, buf: Buffer.from(text) });
@@ -145,6 +151,98 @@ describe('bundle rules: the PDF view', () => {
       errors(file('assets/pdfview-AAAAAAAA.css', '.a{background:url(images/x.svg)}')),
     ).toHaveLength(1);
     expect(errors(file('assets/pdfview-AAAAAAAA.css', '.a{color:var(--link)}'))).toEqual([]);
+  });
+});
+
+describe('bundle rules: the sheet view', () => {
+  it('sorts the sheet view’s chunk and stylesheet into a class of their own', () => {
+    expect(onDemandClass('assets/zoomview-AAAAAAAA.js')).toBe('zoom');
+    expect(onDemandClass('assets/zoomview-BBBBBBBB.css')).toBe('zoom');
+    // Not everything with "zoom" in its name: a first-page file stays the first page's.
+    expect(onDemandClass('assets/zoom-AAAAAAAA.js')).toBeNull();
+    expect(onDemandClass('zoomview-AAAAAAAA.js')).toBeNull();
+  });
+
+  it('counts it against its own budget, not the first page’s', () => {
+    const r = checkBundle([
+      INDEX,
+      file('assets/index-AAAAAAAA.js', 'let a=1'),
+      file('assets/zoomview-AAAAAAAA.js', `var x="${noise(ZOOM_BUDGET.js)}"`),
+      file('assets/zoomview-AAAAAAAA.css', '.zoomv{color:var(--page-fg)}'),
+    ]);
+    expect(r.totals.main.js).toBeLessThan(1024);
+    expect(r.totals.main.css).toBe(0);
+    expect(r.totals.zoom.js).toBeGreaterThan(8 * 1024);
+    expect(r.totals.zoom.css).toBeGreaterThan(0);
+    expect(r.errors).toEqual([]);
+    expect(report(r)).toMatch(/^Sheet view JS \d+\.\d KB gz \(budget 15\.0 KB\), CSS /m);
+  });
+
+  it('holds it to 15 KB of script and a small stylesheet', () => {
+    expect(
+      errors(file('assets/zoomview-AAAAAAAA.js', `var x="${noise(ZOOM_BUDGET.js * 2)}"`)),
+    ).toEqual([expect.stringMatching(/^sheet view JS over budget/)]);
+    expect(
+      errors(file('assets/zoomview-AAAAAAAA.css', `.a{content:"${noise(ZOOM_BUDGET.css * 2)}"}`)),
+    ).toEqual([expect.stringMatching(/^sheet view CSS over budget/)]);
+  });
+
+  it('fails when the first page loads it, named or imported', () => {
+    expect(
+      checkBundle([
+        file(
+          'index.html',
+          '<meta http-equiv="Content-Security-Policy" content="x"><link rel="stylesheet" href="/assets/zoomview-AAAAAAAA.css">',
+        ),
+      ]).errors,
+    ).toEqual([
+      'index.html: the first page loads assets/zoomview-AAAAAAAA.css, a chunk meant to load on demand',
+    ]);
+    expect(
+      errors(
+        file('assets/index-AAAAAAAA.js', 'import{o as e}from"./zoomview-BBBBBBBB.js";e()'),
+        file('assets/zoomview-BBBBBBBB.js', 'export const o=()=>1'),
+      ),
+    ).toEqual([
+      'index.html: the first page loads assets/zoomview-BBBBBBBB.js, a chunk meant to load on demand',
+    ]);
+    // The door the reader opens is fine.
+    expect(
+      errors(
+        file('assets/index-AAAAAAAA.js', 'const v=()=>import("./zoomview-BBBBBBBB.js")'),
+        file('assets/zoomview-BBBBBBBB.js', 'export const o=()=>1'),
+      ),
+    ).toEqual([]);
+  });
+
+  it('a whole build must hold it as a chunk of its own', () => {
+    const folded = [INDEX, file('assets/index-AAAAAAAA.js', 'let zoomview=1')];
+    expect(checkBundle(folded, { whole: true }).errors).toEqual([
+      'no assets/zoomview-*.js: the sheet view is not a chunk of its own',
+    ]);
+    // Its stylesheet alone is not the view.
+    expect(
+      checkBundle([...folded, file('assets/zoomview-AAAAAAAA.css', '.a{}')], { whole: true })
+        .errors,
+    ).toHaveLength(1);
+    expect(
+      checkBundle([...folded, file('assets/zoomview-AAAAAAAA.js', 'export{}')], { whole: true })
+        .errors,
+    ).toEqual([]);
+    // A test's handful of files is not asked for it.
+    expect(checkBundle(folded).errors).toEqual([]);
+  });
+
+  it('gets no allowance: no remote address, no eval, no file loaded from its stylesheet', () => {
+    expect(
+      errors(file('assets/zoomview-AAAAAAAA.js', 'fetch("https://tiles.example.net/1/2/3.jpg")')),
+    ).toHaveLength(1);
+    expect(errors(file('assets/zoomview-AAAAAAAA.js', 'new Function("return 1")'))).toEqual([
+      'assets/zoomview-AAAAAAAA.js: eval/new Function',
+    ]);
+    expect(
+      errors(file('assets/zoomview-AAAAAAAA.css', '.a{cursor:url(grab.cur),grab}')),
+    ).toHaveLength(1);
   });
 });
 

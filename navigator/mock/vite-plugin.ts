@@ -33,7 +33,8 @@ export function mockMiddleware(latencyMs = 25): Connect.NextHandleFunction {
     // As the API does on every response (security.py): the policy, nosniff and the rest.
     for (const [name, value] of Object.entries(API_HEADERS)) res.setHeader(name, value);
     // GET only, as the API's two routes are.
-    const file = req.method === 'GET' ? fileBinary(url.pathname, req.headers.range) : null;
+    const file =
+      req.method === 'GET' ? fileBinary(url.pathname, req.headers.range, url.search) : null;
     if (file) {
       // A stored PDF: bytes, with ranges where the API sends ranges (mock/files.ts).
       res.writeHead(file.status, file.headers);

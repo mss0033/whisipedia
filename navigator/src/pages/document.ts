@@ -42,6 +42,7 @@ import {
 } from '../ui/components.ts';
 import { mountPageMedia } from '../ui/pagemedia.ts';
 import { audioDeck, videoPlayer } from '../ui/player.ts';
+import { sheetZoom } from '../zoom/mount.ts';
 import { type ArchiveContext, archiveBrowser } from './archive.ts';
 import { comicBar, comicView, isComic, looksLikeComic } from './comics.ts';
 import { structureOf, structureView } from './crystal.ts';
@@ -743,7 +744,8 @@ function fileKind(media: string, name: string): string {
  * The stored original a collection document was refined from (a PDF, a
  * scanned map, an archive): shown above the extracted text, so a map is a
  * picture and a handbook keeps its figures. PDFs open in the Navigator's own
- * view (src/pdf); map scans show a server-made JPEG preview.
+ * view (src/pdf); map scans show a server-made JPEG preview, and a sheet with a
+ * tile pyramid can be zoomed into (src/zoom).
  */
 /** What a media original needs from the app: the viewer's skin and playback memory. */
 export interface MediaContext {
@@ -778,7 +780,7 @@ export function pageFragment(urlNative: string | null | undefined): string {
 
 export function originalPanel(
   doc: Pick<DocumentResponse, 'original' | 'title' | 'kind'> &
-    Partial<Pick<DocumentResponse, 'text' | 'url_native'>>,
+    Partial<Pick<DocumentResponse, 'text' | 'url_native' | 'source_name' | 'license'>>,
   urlOf: (path: string) => string = (path) => path,
   media?: MediaContext,
   archive?: ArchiveContext,
@@ -808,11 +810,29 @@ export function originalPanel(
   const picture = o.preview_url && (!pdf || sheet);
   let view: HTMLElement | null = null;
   if (picture && o.preview_url) {
-    view = h(
+    const preview = h(
       'a',
       { class: 'original-preview', href: url, target: '_blank', rel: 'noopener' },
       h('img', { src: urlOf(o.preview_url), alt: `Preview of ${doc.title}`, loading: 'lazy' }),
     );
+    // A sheet the library can cut into tiles: the preview shows at once, as before, with the offer
+    // to zoom into its detail (src/zoom, loaded on the reader's word). It needs a page life to end
+    // its requests with.
+    view =
+      o.tiles_url && pdfs
+        ? sheetZoom(preview, {
+            tilesUrl: o.tiles_url,
+            fileUrl: url,
+            name: o.name,
+            title: doc.title,
+            text: doc.text,
+            sourceName: doc.source_name,
+            license: doc.license,
+            urlOf,
+            life: pdfs.life,
+            theme: media?.app.theme,
+          })
+        : preview;
   } else if (o.media_type === 'application/pdf') {
     // Loaded when asked for, not with the page: the whole-file cost (13 MB for one chapter's page)
     // is the reader's choice, and so is the 600 KB of PDF reader. The Navigator's own view

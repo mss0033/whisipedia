@@ -451,6 +451,7 @@ describe('original file panel for an archive', () => {
           inline: false,
           preview_url: null,
           archive_url: '/v1/files/x/archive',
+          tiles_url: null,
         },
       },
       (p) => p,

@@ -20,6 +20,12 @@ export const TEX_BUDGET = { js: 120 * 1024 };
 // 603 KB once Vite has minified them. The stylesheet is written by hand (styles/pdf.css): 6 KB.
 export const PDF_CHUNK = /^assets\/(pdfview|pdf\.worker\.min)-/;
 export const PDF_BUDGET = { js: 620 * 1024, css: 6 * 1024 };
+// The sheet view (src/zoom: a map sheet's scan panned and zoomed on a canvas, our own code with no
+// library under it) loads only when a reader asks to zoom into a sheet: its own budget. 15 KB: the
+// review's figure for an own viewer (OpenSeadragon would have been 110 KB, and writes a <style>
+// the policy refuses). Its stylesheet is a page of rules.
+export const ZOOM_CHUNK = /^assets\/zoomview-/;
+export const ZOOM_BUDGET = { js: 15 * 1024, css: 3 * 1024 };
 // pdf.js's static data, copied by vite.config.ts to dist/pdfjs-<version>/: character maps, fonts,
 // an ICC profile, licences, and exactly two scripts, the JavaScript decoders for JPEG 2000 and
 // JBIG2/CCITT images that the worker imports when a page holds such an image (the policy forbids
@@ -74,14 +80,16 @@ export function onDemandClass(rel) {
   if (TEX_CHUNK.test(rel)) return 'tex';
   if (PDF_CHUNK.test(rel)) return 'pdf';
   if (PDF_DATA.test(rel)) return 'pdf-data';
+  if (ZOOM_CHUNK.test(rel)) return 'zoom';
   return null;
 }
 
 /**
- * Check a bundle. `files` is [{ rel, buf }] with `rel` relative to dist/ (forward slashes).
+ * Check a bundle. `files` is [{ rel, buf }] with `rel` relative to dist/ (forward slashes);
+ * `whole` says they are a complete build, which must then hold every chunk meant to be apart.
  * Returns the errors, the gzip totals per class and a row per file.
  */
-export function checkBundle(files) {
+export function checkBundle(files, { whole = false } = {}) {
   const errors = [];
   const totals = {
     main: { js: 0, css: 0 },
@@ -89,6 +97,7 @@ export function checkBundle(files) {
     tex: { js: 0, css: 0 },
     pdf: { js: 0, css: 0 },
     'pdf-data': { js: 0, css: 0 },
+    zoom: { js: 0, css: 0 },
   };
   const rows = [];
   const texts = new Map();
@@ -130,6 +139,8 @@ export function checkBundle(files) {
         errors.push(`${rel}: remote @import`);
       if (ext === 'css' && pdf && /url\(/i.test(text))
         errors.push(`${rel}: the PDF stylesheet loads a file (url(…)); it is written to need none`);
+      if (ext === 'css' && cls === 'zoom' && /url\(/i.test(text))
+        errors.push(`${rel}: the sheet view's stylesheet loads a file (url(…)); it needs none`);
       if (ext === 'js') {
         let code = text;
         if (cls === 'map') code = code.replace(MAP_ALLOWED_EVAL, '');
@@ -149,7 +160,8 @@ export function checkBundle(files) {
     }
   }
 
-  // The map, TeX and PDF chunks load only with a map, a formula or a PDF. If the first page names
+  // The map, TeX, PDF and sheet-view chunks load only with a map, a formula, a PDF or a sheet the
+  // reader zooms into. If the first page names
   // one, a module the whole app needs was bundled into it (2026-11-13: the place rows' imports went
   // into the MapLibre chunk, and every page loaded 1.1 MB before it could start). The same when a
   // script the first page loads imports one statically (2026-11-14: Vite's preload helper went into
@@ -188,9 +200,17 @@ export function checkBundle(files) {
   over('PDF JS', totals.pdf.js, PDF_BUDGET.js);
   over('PDF CSS', totals.pdf.css, PDF_BUDGET.css);
   over('PDF fallback decoders', totals['pdf-data'].js, PDF_DATA_BUDGET.js);
+  over('sheet view JS', totals.zoom.js, ZOOM_BUDGET.js);
+  over('sheet view CSS', totals.zoom.css, ZOOM_BUDGET.css);
   // A TeX chunk has no stylesheet of its own and the PDF data has none: either would be uncounted.
   if (totals.tex.css) errors.push('TeX CSS: a stylesheet no budget counts');
   if (totals['pdf-data'].css) errors.push('PDF data CSS: a stylesheet no budget counts');
+
+  // A whole build (the command's dist/, not a test's handful of files) must hold the sheet view
+  // as a chunk of its own: were it folded into the first page's script, nothing above would
+  // notice, and every page would carry it.
+  if (whole && !files.some(({ rel }) => ZOOM_CHUNK.test(rel) && rel.endsWith('.js')))
+    errors.push('no assets/zoomview-*.js: the sheet view is not a chunk of its own');
 
   rows.sort((a, b) => b[2] - a[2]);
   return { errors, totals, rows };
@@ -222,6 +242,9 @@ export function report({ totals, rows }) {
   );
   lines.push(
     `PDF JS ${kb(totals.pdf.js)} gz (budget ${kb(PDF_BUDGET.js)}), CSS ${kb(totals.pdf.css)} gz (budget ${kb(PDF_BUDGET.css)}), fallback decoders ${kb(totals['pdf-data'].js)} gz (budget ${kb(PDF_DATA_BUDGET.js)})`,
+  );
+  lines.push(
+    `Sheet view JS ${kb(totals.zoom.js)} gz (budget ${kb(ZOOM_BUDGET.js)}), CSS ${kb(totals.zoom.css)} gz (budget ${kb(ZOOM_BUDGET.css)})`,
   );
   return lines.join('\n');
 }
