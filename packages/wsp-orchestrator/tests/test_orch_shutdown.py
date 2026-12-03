@@ -396,3 +396,139 @@ def test_a_daemon_that_ends_without_a_signal_leaves_no_deadline_thread(tmp_path:
     thread.join(5)
     orch.close()
     assert (thread.is_alive(), exits) == (False, [])
+
+
+# --- verification of 2026-12-03: the same, in a real process with a real SIGTERM ----------------------
+
+_STUCK_MAIN_THREAD = """
+import sys, threading
+from wsp_orchestrator import daemon
+from wsp_orchestrator.orchestrator import Orchestrator
+
+print("daemon module:", daemon.__file__, file=sys.stderr, flush=True)
+daemon.STOP_DEADLINE_MARGIN_SECONDS = 1.0
+
+
+def stuck(self):
+    open(sys.argv[2], "w").close()
+    threading.Event().wait()  # the main thread in a call that never returns
+
+
+Orchestrator.dispatch = stuck
+raise SystemExit(daemon.main(["--config-dir", sys.argv[1]]))
+"""
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="POSIX signals")
+def test_a_daemon_whose_main_thread_is_stuck_leaves_by_itself_after_sigterm_and_starts_clean(
+    tmp_path: Path,
+) -> None:
+    """Nothing faked but the place where the main thread hangs: the signal reaches the deadline
+    thread through the wakeup pipe, the process ends with code 0 long before systemd would kill it
+    (``TimeoutStopSec`` 120 s; here the grace is 0.2 s and the margin 1 s), and the state DB it leaves
+    says the stop was a clean one. Without the deadline the process stays until it is killed."""
+    cfg_dir = tmp_path / "config"
+    cfg_dir.mkdir()
+    state_db = tmp_path / "state" / "o.sqlite3"
+    orch = {
+        "state_db": str(state_db),
+        "workdir": str(tmp_path / "work"),
+        "metrics_path": str(tmp_path / "metrics" / "o.prom"),
+        "poll_interval_seconds": 0.05,
+        "shutdown_grace_seconds": 0.2,
+        "wiring": "wsp_orchestrator.testing:demo_wiring",
+    }
+    text = '[acquirer]\ncycle = "monthly"\n[orchestrator]\n' + "".join(
+        f"{k} = {json.dumps(v)}\n" for k, v in orch.items()
+    )
+    (cfg_dir / "default.toml").write_text(text)
+    marker = tmp_path / "stuck"
+    proc = subprocess.Popen(
+        [sys.executable, "-c", _STUCK_MAIN_THREAD, str(cfg_dir), str(marker)],
+        env={**os.environ, "WSP_NO_LOCAL_CONFIG": "1"},
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+    )
+    code: int | None = None
+    try:
+        deadline = time.monotonic() + 30
+        while not marker.exists() and time.monotonic() < deadline and proc.poll() is None:
+            time.sleep(0.05)
+        assert marker.exists(), "the daemon never reached its loop"
+        running = _meta(state_db, "daemon:running")
+        t0 = time.monotonic()
+        proc.send_signal(signal.SIGTERM)
+        try:
+            code = proc.wait(timeout=12)
+        except subprocess.TimeoutExpired:
+            code = None  # still there: only a kill ends it
+        elapsed = time.monotonic() - t0
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+    assert proc.stderr is not None
+    log = proc.stderr.read().decode()
+    assert running is not None  # the mark of a running daemon was set when the signal came
+    assert code == 0, f"after {elapsed:.1f} s: {log[-2000:]}"
+    assert 1.0 <= elapsed < 10
+    assert "the stop did not finish in time" in log
+    assert "orchestrator stopped" not in log  # the main thread never got to the end of the stop
+    assert _meta(state_db, "daemon:running") is None  # the next start does not count an unclean stop
+    assert json.loads(_meta(state_db, ABANDONED_STEPS_META) or "null") == []
+
+
+def _meta(state_db: Path, key: str) -> str | None:
+    import sqlite3
+
+    db = sqlite3.connect(state_db, timeout=10)
+    try:
+        row = db.execute("SELECT value FROM meta WHERE key = ?", (key,)).fetchone()
+    finally:
+        db.close()
+    return None if row is None else str(row[0])
+
+
+@pytest.mark.parametrize("recorded", [True, False])
+def test_a_stop_recorded_by_the_deadline_skips_no_recovery_of_a_step_cut_in_the_middle(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, recorded: bool
+) -> None:
+    """What "recorded as clean" changes at the next start, with a refine step cut in the middle by
+    the exit: the step's token is cleared and its job is put back either way, so the step runs
+    again from its start; only the counting differs (no unclean stop, no crash against the release).
+    Not recorded (the kill of 2026-12-02): the same recovery, plus an unclean stop and one crash."""
+    from wsp_orchestrator import daemon
+
+    orch, world, _ = _stuck_in_refine(tmp_path)
+    token = _step_token(orch)
+    if recorded:
+        exits: list[int] = []
+        daemon.stop_deadline(orch, lambda: True, threading.Event(), 0.0, exits.append)
+        assert exits == [0]
+        assert json.loads(orch.store.get_meta(ABANDONED_STEPS_META) or "[]") == [token]
+    # the process is gone here (os._exit): its job thread writes nothing more, its flock is dropped
+    assert orch._daemon_lock is not None  # pyright: ignore[reportPrivateUsage]
+    os.close(orch._daemon_lock)  # pyright: ignore[reportPrivateUsage]
+    orch._daemon_lock = None  # pyright: ignore[reportPrivateUsage]
+    orch.store.close()
+    orch.waker.close()
+
+    again = Orchestrator(
+        make_settings(tmp_path, scrub_slices=1), world.wiring(), clock=orch.clock, check_local=False
+    )
+    caplog.clear()  # the first start is in it when an earlier test configured the logging
+    with caplog.at_level("INFO", logger="wsp.orchestrator"):
+        again.start()
+    [started] = [r for r in caplog.records if r.getMessage() == "orchestrator started"]
+    fields: dict[str, Any] = started.fields  # type: ignore[attr-defined]
+    rec = again.store.get_release("src", "2026-10-01")
+    assert rec is not None
+    # either way: the job that ran the step is back in the queue and the step is free to start again
+    assert fields["recovered_jobs"] >= 1
+    assert (rec.state, rec.step_token) == (ReleaseState.SEALED, None)
+    assert again.queue.active(JobKind.FETCH_RELEASE, "src/2026-10-01") is not None
+    # the counting
+    assert fields["unclean_previous_stop"] is (not recorded)
+    assert fields["crashed_steps"] == (0 if recorded else 1)
+    assert rec.crash_count == (0 if recorded else 1)
+    again.close()

@@ -5,9 +5,11 @@ from pathlib import Path
 import pytest
 from vaultkit import GEN, SOURCE, Clock, SealFn, corrupt
 
-from wsp_core.model import VerdictStatus
+from wsp_core.model import GenerationStatus, VerdictStatus
 from wsp_vault.ledger import JsonlLedger
+from wsp_vault.manifest import MANIFEST_NAME, SIGNATURE_NAME, STAGING_RECORD
 from wsp_vault.scrub import RateLimiter, Scrubber
+from wsp_vault.signing import Ed25519Signer
 from wsp_vault.vault import FileVault
 
 
@@ -346,3 +348,133 @@ def test_a_missing_file_is_reported_although_the_manifest_no_longer_verifies(
     assert [(f.relpath, f.status) for f in first.findings] == [("dir1/file-00001.bin", VerdictStatus.MISSING)]
     second = Scrubber(vault, state, clock=clock).run()
     assert [(f.relpath, f.status) for f in second.findings] == [(None, VerdictStatus.MISMATCH)]
+
+
+# --- verification of 2026-12-03 -----------------------------------------------------------------------
+
+
+def test_a_run_in_a_new_process_reads_no_manifest_of_the_vault(
+    vault: FileVault,
+    signer: Ed25519Signer,
+    tmp_path: Path,
+    clock: Clock,
+    make_local: Callable[[str, bytes], Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A run asks the vault which generations are sealed. Asked with ``generations()``, a process that
+    had no manifest in its cache read every manifest of the vault for that list alone and held an
+    object for each of its files (measured at 1,001,800 files: 270 MB a run, 250 MB of it kept), with
+    the inventory already in the state file. The manifests are counted where they are read."""
+    _seal_many(vault, make_local, generations=3, files=4)
+    state = tmp_path / "local" / "scrub.sqlite"
+    assert Scrubber(vault, state, clock=clock).run(max_files=5).files_checked == 5
+    read: list[str] = []
+    real = Path.read_bytes
+
+    def read_bytes(self: Path) -> bytes:
+        if self.name == "MANIFEST.json":
+            read.append(self.parent.name)
+        return real(self)
+
+    monkeypatch.setattr(Path, "read_bytes", read_bytes)
+    later = FileVault(vault.root, signer, domains={SOURCE: "reference"}, clock=clock)  # nothing cached
+    again = Scrubber(later, state, clock=clock).run()
+    assert read == []
+    assert (again.files_checked, again.ok, again.complete) == (7, True, True)
+
+
+def test_a_staging_folder_that_cannot_be_read_does_not_stop_the_scrub(
+    vault: FileVault, tmp_path: Path, clock: Clock, make_local: Callable[[str, bytes], Path]
+) -> None:
+    """The scrub is about sealed generations. The list it asked for also described every staging
+    folder of the source, so a staging record that does not parse ended the whole run with the parse
+    error, and nothing of the vault was checked for as long as it lay there."""
+    (gen,) = _seal_many(vault, make_local, generations=1, files=3)
+    staging = vault.stage(SOURCE, "2026-12-01")
+    (staging / STAGING_RECORD).write_text("{")
+    report = Scrubber(vault, tmp_path / "local" / "scrub.sqlite", clock=clock).run()
+    assert (report.files_checked, report.ok, report.complete) == (3, True, True)
+    corrupt(vault.library_path(SOURCE, gen) / "dir1/file-00001.bin", offset=0)
+    clock.advance(days=31)
+    again = Scrubber(vault, tmp_path / "local" / "scrub.sqlite", clock=clock).run()
+    assert [f.relpath for f in again.findings] == ["dir1/file-00001.bin"]
+
+
+def test_the_sealed_ids_are_the_generations_the_scrub_always_visited(
+    vault: FileVault, tmp_path: Path, clock: Clock, make_local: Callable[[str, bytes], Path]
+) -> None:
+    """``sealed_ids`` must name exactly what the scrub took from ``generations()``: SEALED and
+    DEGRADED ones, whatever state each folder is in. One left out would never be read again."""
+    ids = _seal_many(vault, make_local, generations=5, files=2)
+    pruned, healthy, marked, unsigned, torn = ids  # the newest is never pruned
+    vault.mark_degraded(SOURCE, marked, "test", ["dir0/file-00000.bin"])
+    sig = vault.library_path(SOURCE, unsigned) / SIGNATURE_NAME
+    os.chmod(sig, 0o644)
+    sig.write_bytes(b"not a signature")
+    manifest = vault.library_path(SOURCE, torn) / MANIFEST_NAME
+    os.chmod(manifest, 0o644)
+    manifest.write_bytes(manifest.read_bytes()[:40])
+    vault.prune(SOURCE, pruned)
+    vault.stage(SOURCE, "2026-12-01")  # staged only
+    signed_staging = vault.stage(SOURCE, "2026-12-02")  # a seal that signed and stopped before the move
+    for name in (MANIFEST_NAME, SIGNATURE_NAME):
+        (signed_staging / name).write_bytes((vault.library_path(SOURCE, healthy) / name).read_bytes())
+    (vault.source_dir(SOURCE) / "2026-12-03").mkdir()  # a folder in the library without a manifest
+    visited = [
+        g.generation_id
+        for g in vault.generations(SOURCE)
+        if g.status in (GenerationStatus.SEALED, GenerationStatus.DEGRADED)
+    ]
+    assert visited == [healthy, marked, unsigned, torn]
+    assert vault.sealed_ids(SOURCE) == visited
+    assert vault.sealed_ids("no-such-source") == []
+    # and the scrub says so of each: the two that do not verify are findings, the rest is read
+    report = Scrubber(vault, tmp_path / "local" / "scrub.sqlite", clock=clock).run()
+    assert sorted((f.generation_id, f.relpath, f.status) for f in report.findings) == [
+        (unsigned, None, VerdictStatus.MISMATCH),
+        (torn, None, VerdictStatus.MISMATCH),
+    ]
+    assert report.files_checked == 4
+
+
+def test_a_scrub_run_by_hand_beside_the_daemon_is_waited_for(
+    vault: FileVault,
+    tmp_path: Path,
+    clock: Clock,
+    make_local: Callable[[str, bytes], Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Two runs may write the state file at a time (``wsp vault scrub`` beside the daemon's slice):
+    each waits for the other's write. A run that asked for its write lock with a transaction open
+    over the walk's read did not wait: SQLite refuses at once to turn a read lock into a write lock
+    while another writer holds one, and the run ended with "database is locked"."""
+    import sqlite3
+    import threading
+
+    import wsp_vault.scrub as scrub_module
+
+    _seal_many(vault, make_local, generations=1, files=2)
+    state = tmp_path / "local" / "scrub.sqlite"
+    real = scrub_module._walk  # pyright: ignore[reportPrivateUsage]
+    timers: list[threading.Timer] = []
+
+    def walk(root: Path) -> list[str]:
+        other = sqlite3.connect(state, isolation_level=None, check_same_thread=False)
+        other.execute("BEGIN IMMEDIATE")  # the other run, in the middle of a write
+
+        def done() -> None:
+            other.execute("ROLLBACK")
+            other.close()
+
+        timers.append(threading.Timer(0.3, done))
+        timers[-1].start()
+        return list(real(root))
+
+    monkeypatch.setattr(scrub_module, "_walk", walk)
+    try:
+        report = Scrubber(vault, state, clock=clock).run()
+    finally:
+        for timer in timers:
+            timer.join()
+    assert len(timers) == 1
+    assert (report.files_checked, report.ok, report.complete) == (2, True, True)

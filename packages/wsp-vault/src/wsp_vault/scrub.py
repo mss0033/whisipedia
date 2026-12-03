@@ -49,7 +49,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
-from wsp_core.model import GenerationStatus, VerdictStatus
+from wsp_core.model import VerdictStatus
 from wsp_core.ports import Ledger
 from wsp_vault.atomic import DEFAULT_READ_RETRY, RetryPolicy, readback
 from wsp_vault.attest import FORMATS as ATTESTATION_DOCS
@@ -433,11 +433,10 @@ class Scrubber:
             raise _Abort(f"cannot list the vault: {exc}") from exc
         for source_id in sources:
             try:
-                gens = [
-                    g
-                    for g in self._vault.generations(source_id)
-                    if g.status in (GenerationStatus.SEALED, GenerationStatus.DEGRADED)
-                ]
+                # The ids only: generations() reads every manifest of the source again and holds an
+                # object for each of its files, in every run (270 MB at a million files), and fails
+                # for the whole source on a staging record that does not parse.
+                gens = self._vault.sealed_ids(source_id)
             except OSError as exc:
                 failed = True
                 findings.append(ScrubFinding(source_id, "*", None, VerdictStatus.UNREADABLE, str(exc)))
@@ -449,7 +448,7 @@ class Scrubber:
                 if self._should_stop():
                     db.commit()
                     return failed, True
-                found = self._scheduled_inventory(db, now, source_id, gen.generation_id)
+                found = self._scheduled_inventory(db, now, source_id, gen)
                 failed = failed or any(f.unreadable and f.relpath is None for f in found)
                 findings.extend(found)
         db.commit()
@@ -503,6 +502,10 @@ class Scrubber:
             seen, found = True, cached
         if seen:
             db.execute("INSERT OR REPLACE INTO temp.seen VALUES (?, ?, ?)", (key, *_bounds(key)))
+            # Ended here: a transaction left open keeps the read lock of the walk's SELECT, and a
+            # write that starts from a read lock does not wait for another writer (a scrub run by
+            # hand beside the daemon's): it fails at once with "database is locked".
+            db.commit()
             if walk:
                 found = self._walked(db, source_id, generation_id, found)
         unreadable = any(f.unreadable for f in found)

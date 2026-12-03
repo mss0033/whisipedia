@@ -1204,6 +1204,19 @@ class FileVault:
                     out.append(self._staging_generation(source_id, path))
         return sorted(out, key=lambda g: g.generation_id)
 
+    def sealed_ids(self, source_id: str) -> list[str]:
+        """Ids of the generations :meth:`generations` gives as SEALED or DEGRADED, in its order, with
+        no manifest read: the folders of the source in the library that hold a manifest (one whose
+        signature does not hold is DEGRADED there, and is named here; a staging folder never is,
+        with a signed manifest or without). For the scrub, which asks before every run and reads the
+        manifests it needs itself: :meth:`generations` read and verified every manifest of the source
+        that was not in the cache, held an ``Artifact`` for each of its files and read the record of
+        every staging folder (measured at 1,001,800 files in 403 generations: 270 MB a run)."""
+        src = self.source_dir(source_id)
+        if not src.is_dir():
+            return []
+        return sorted(path.name for path in src.iterdir() if (path / MANIFEST_NAME).is_file())
+
     def generation_summaries(
         self, source_id: str
     ) -> tuple[GenerationSummary | None, list[GenerationSummary]]:

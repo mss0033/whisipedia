@@ -72,9 +72,14 @@ reports a bad one as a finding; it is evidence and is never re-signed or "repair
   work waits between files and between parity sets).
 * The scrub's memory does not follow the size of the vault: its inventory (the files of every
   generation and what each must hash to) is in `scrub.sqlite` (`inventory`, `inventories`,
-  `known_extra`; about 400 MB a million files, local disk), one generation's manifest is in the
-  process at a time, and the due files are read a page at a time. A new process reads again only the
-  documents whose `(mtime, size)` changed. The state file is an unsigned copy: a file that does not
+  `known_extra`; about 320 MB a million files beside the 280 MB of the per-file history, 600 MB in
+  all, local disk), one generation's manifest is in the process at a time, and the due files are read
+  a page at a time. A new process reads again only the documents whose `(mtime, size)` changed, and
+  asks the vault for the ids of the sealed generations only (`FileVault.sealed_ids`: `generations()`
+  read every manifest for that list, 270 MB a run at a million files). Measured at 1,001,800 files in
+  403 generations: a run that finds its inventory adds 5 MB to the process; the run that writes it
+  (the first one, and each generation once a cycle) peaks 180 MB higher, most of it the vault's
+  manifest cache (64 MB of manifest text), which stays. The state file is an unsigned copy: a file that does not
   match its row is compared with the signed manifest, read again, before a finding is reported. A
   shutdown also ends the inventory between two generations (2026-12-02: the inventory of 1,035,511
   files was 1.5 GB of objects in the orchestrator, which sat throttled over its `MemoryHigh`).
